@@ -246,6 +246,9 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 	if ((featureflags & DMU_BACKUP_FEATURE_LZ4) &&
 	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_LZ4_COMPRESS))
 		return (SET_ERROR(ENOTSUP));
+	if ((featureflags & DMU_BACKUP_FEATURE_ZSTD) &&
+	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_ZSTD_COMPRESS))
+		return (SET_ERROR(ENOTSUP));
 
 	/*
 	 * The receiving code doesn't know how to translate large blocks
@@ -582,6 +585,9 @@ dmu_recv_resume_begin_check(void *arg, dmu_tx_t *tx)
 		return (SET_ERROR(ENOTSUP));
 	if ((featureflags & DMU_BACKUP_FEATURE_LZ4) &&
 	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_LZ4_COMPRESS))
+		return (SET_ERROR(ENOTSUP));
+	if ((featureflags & DMU_BACKUP_FEATURE_ZSTD) &&
+	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_ZSTD_COMPRESS))
 		return (SET_ERROR(ENOTSUP));
 
 	/*
@@ -2114,6 +2120,11 @@ receive_read_record(struct receive_arg *ra)
 	case DRR_WRITE:
 	{
 		struct drr_write *drrw = &ra->rrd->header.drr_u.drr_write;
+		/* zstd records are valid only in streams that announce them */
+		if (drrw->drr_compressiontype == ZIO_COMPRESS_ZSTD &&
+		    !(ra->featureflags & DMU_BACKUP_FEATURE_ZSTD))
+			return (SET_ERROR(EINVAL));
+
 		arc_buf_t *abuf;
 		boolean_t is_meta = DMU_OT_IS_METADATA(drrw->drr_type);
 		uint64_t size = DRR_WRITE_PAYLOAD_SIZE(drrw);
@@ -2172,6 +2183,10 @@ receive_read_record(struct receive_arg *ra)
 		uint32_t size;
 		void *buf;
 
+		if (drrwe->drr_compression == ZIO_COMPRESS_ZSTD &&
+		    !(ra->featureflags & DMU_BACKUP_FEATURE_ZSTD))
+			return (SET_ERROR(EINVAL));
+
 		size = P2ROUNDUP(drrwe->drr_psize, 8);
 		if (size > SPA_MAXBLOCKSIZE)
 			return (SET_ERROR(ERANGE));
@@ -2207,6 +2222,10 @@ receive_read_record(struct receive_arg *ra)
 	case DRR_SPILL:
 	{
 		struct drr_spill *drrs = &ra->rrd->header.drr_u.drr_spill;
+		if (drrs->drr_compressiontype == ZIO_COMPRESS_ZSTD &&
+		    !(ra->featureflags & DMU_BACKUP_FEATURE_ZSTD))
+			return (SET_ERROR(EINVAL));
+
 		arc_buf_t *abuf;
 		uint64_t len = DRR_SPILL_PAYLOAD_SIZE(drrs);
 
