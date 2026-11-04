@@ -800,7 +800,8 @@ tests = ['rsend_001_pos', 'rsend_002_pos', 'rsend_003_pos', 'rsend_004_pos',
     'send_realloc_encrypted_files', 'send_holds', 'send_freeobjects',
     'send_realloc_dnode_size', 'send_realloc_dnode_nblkptr',
     'send_spill_block',
-    'send_mixed_raw', 'send_raw_large_blocks', 'send-wDR_encrypted_zvol']
+    'send_mixed_raw', 'send_raw_large_blocks', 'send-wDR_encrypted_zvol',
+    'send_embedded_large_block']
 tags = ['functional', 'rsend']
 
 [tests/functional/scrub_mirror]
