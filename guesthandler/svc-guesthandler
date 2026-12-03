@@ -1,0 +1,76 @@
+#!/sbin/sh
+# implement ordered VM start-up and shutdown on SmartOS | tamas@gerczei.eu
+
+. /lib/svc/share/smf_include.sh
+
+if [ -z "$SMF_FMRI" ]; then
+	print "this script can only be invoked by smf(5)"
+	exit $SMF_EXIT_ERR_NOSMF
+fi
+
+ME=${0##*/svc-}
+
+function log {
+	logger -p daemon.notice -t $ME "$@"
+}
+
+function disarm {
+	# keep svc:/system/zones from booting this VM on its own;
+	# vmadm start re-arms it, so do this after every start
+	vmadm update $1 autoboot=false >/dev/null 2>&1 ||
+	    log "$1 could not set autoboot=false"
+}
+
+case $1 in
+start)
+	ORDER=$(vmadm list -Ho uuid,tags.priority -s tags.priority \
+	    tags.priority='~[^0]' | cut -d " " -f1)
+	log "start-up order: $ORDER"
+
+	for UUID in $ORDER; do
+		STATE=$(vmadm list -Ho state uuid=$UUID)
+		if [[ $STATE == running ]]; then
+			log "$UUID already running (booted outside guesthandler?)"
+		elif OUT=$(vmadm start $UUID 2>&1); then
+			log "$UUID started"
+			sleep ${DELAY:-0}
+		else
+			log "$UUID failed to start: $OUT"
+		fi
+		disarm $UUID
+	done
+	;;
+
+stop)
+	ORDER=$(vmadm list -Ho uuid,tags.priority -s -tags.priority \
+	    state=running | cut -d " " -f1)
+	log "shutdown order: $ORDER"
+
+	for UUID in $ORDER; do
+		if OUT=$(vmadm stop $UUID 2>&1); then
+			log "$UUID stopped"
+		else
+			log "$UUID failed to stop: $OUT"
+		fi
+	done
+
+	# grace period, then force whatever is left
+	WAIT_UNTIL=$(($(date +%s) + ${GRACE_PERIOD:-300}))
+	while [[ -n $(vmadm list -Ho uuid state=running) ]]; do
+		if [ $(date +%s) -gt $WAIT_UNTIL ]; then
+			for UUID in $(vmadm list -Ho uuid state=running); do
+				log "$UUID still running after grace period, forcing"
+				vmadm stop -F $UUID >/dev/null 2>&1
+			done
+			break
+		fi
+		sleep ${WAIT_INTERVAL:-10}
+	done
+	;;
+
+*)
+	exit $SMF_EXIT_ERR_CONFIG
+	;;
+esac
+
+exit $SMF_EXIT_NODAEMON
