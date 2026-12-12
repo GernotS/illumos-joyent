@@ -122,6 +122,39 @@ lz4_decompress(void *s_start, void *d_start, size_t s_len, size_t d_len,
 }
 
 /*
+ * As lz4_decompress(), but for ZFS blocks, which must expand to exactly
+ * d_len bytes: a short result is treated as a failure, so that truncated
+ * output is never accepted as a valid block. lz4_decompress() keeps its
+ * looser semantics for its other callers, which may pass a larger buffer.
+ */
+int
+lz4_decompress_zfs(void *s_start, void *d_start, size_t s_len, size_t d_len,
+    int n __unused)
+{
+	const char *src = s_start;
+#if defined(_KERNEL) || defined(_FAKE_KERNEL)
+	uint32_t bufsiz = BE_IN32(s_start);
+#else
+	uint32_t bufsiz = htonl(*(uint32_t *)s_start);
+#endif
+	int decoded;
+
+	/* invalid compressed buffer size encoded at start */
+	if (bufsiz + sizeof (bufsiz) > s_len)
+		return (1);
+
+	/*
+	 * LZ4_uncompress_unknownOutputSize() returns the number of bytes
+	 * decoded on success, or a negative value on failure.
+	 */
+	decoded = LZ4_uncompress_unknownOutputSize(&src[sizeof (bufsiz)],
+	    d_start, bufsiz, d_len);
+	if (decoded < 0 || (size_t)decoded != d_len)
+		return (1);
+	return (0);
+}
+
+/*
  * LZ4 API Description:
  *
  * Simple Functions:

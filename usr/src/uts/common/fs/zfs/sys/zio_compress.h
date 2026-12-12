@@ -170,6 +170,8 @@ extern size_t lz4_compress(void *src, void *dst, size_t s_len, size_t d_len,
     int level);
 extern int lz4_decompress(void *src, void *dst, size_t s_len, size_t d_len,
     int level);
+extern int lz4_decompress_zfs(void *src, void *dst, size_t s_len,
+    size_t d_len, int level);
 extern size_t zfs_zstd_compress(void *src, void *dst, size_t s_len,
     size_t d_len, int level);
 extern int zfs_zstd_decompress(void *src, void *dst, size_t s_len,
