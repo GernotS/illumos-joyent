@@ -61,12 +61,12 @@ function cleanup
 		destroy_pool $TESTPOOL-l2arc
 	fi
 
-	log_must set_tunable64 zfs_compressed_arc_enabled $origin_carc_setting
+	log_must set_tunable32 zfs_compressed_arc_enabled $origin_carc_setting
 }
 log_onexit cleanup
 
 # Enable Compressed ARC so that in-ARC and on-disk will match
-log_must set_tunable64 zfs_compressed_arc_enabled 1
+log_must set_tunable32 zfs_compressed_arc_enabled 1
 
 log_must rm -rf $VDIR
 log_must mkdir -p $VDIR
