@@ -24,6 +24,7 @@ extern "C" {
 
 extern size_t lz4_compress(void *, void *, size_t, size_t, int);
 extern int lz4_decompress(void *, void *, size_t, size_t, int);
+extern int lz4_decompress_zfs(void *, void *, size_t, size_t, int);
 
 #ifdef __cplusplus
 }
