@@ -2418,6 +2418,9 @@ file path=opt/zfs-tests/tests/functional/compression/l2arc_encrypted mode=0555
 file \
     path=opt/zfs-tests/tests/functional/compression/l2arc_encrypted_no_compressed_arc \
     mode=0555
+file \
+    path=opt/zfs-tests/tests/functional/compression/l2arc_encrypted_recompress \
+    mode=0555
 file path=opt/zfs-tests/tests/functional/compression/setup mode=0555
 file path=opt/zfs-tests/tests/functional/compression/testpool_zstd.bz2 mode=0444
 file path=opt/zfs-tests/tests/functional/compression/testpool_zstd_map.txt \
