@@ -61,7 +61,7 @@ function cleanup
 		destroy_pool $TESTPOOL-l2arc
 	fi
 
-	log_must set_tunable64 zfs_compressed_arc_enabled $origin_carc_setting
+	log_must set_tunable32 zfs_compressed_arc_enabled $origin_carc_setting
 }
 log_onexit cleanup
 
@@ -70,7 +70,7 @@ log_must mkdir -p $VDIR
 log_must mkfile $SIZE $VDEV
 
 # Disable Compressed ARC so that in-ARC and on-disk will not match
-log_must set_tunable64 zfs_compressed_arc_enabled 0
+log_must set_tunable32 zfs_compressed_arc_enabled 0
 
 typeset fill_mb=800
 typeset cache_sz=$(( floor($fill_mb / 2) ))
