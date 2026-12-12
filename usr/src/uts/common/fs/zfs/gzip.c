@@ -65,5 +65,9 @@ gzip_decompress(void *s_start, void *d_start, size_t s_len, size_t d_len, int n)
 	if (z_uncompress_sleep(d_start, &dstlen, s_start, s_len) != Z_OK)
 		return (-1);
 
+	/* A ZFS block must expand to exactly d_len bytes. */
+	if (dstlen != d_len)
+		return (-1);
+
 	return (0);
 }
