@@ -749,6 +749,11 @@ typedef struct arc_stats {
 	kstat_named_t arcstat_l2_writes_sent;
 	kstat_named_t arcstat_l2_writes_done;
 	kstat_named_t arcstat_l2_writes_error;
+	/*
+	 * Number of times the L2ARC feed skipped a buffer because
+	 * l2arc_apply_transforms() failed for it.
+	 */
+	kstat_named_t arcstat_l2_writes_transform_error;
 	kstat_named_t arcstat_l2_writes_lock_retry;
 	kstat_named_t arcstat_l2_evict_lock_retry;
 	kstat_named_t arcstat_l2_evict_reading;
