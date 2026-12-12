@@ -44,6 +44,7 @@
 #include <sys/zfs_ioctl.h>
 #include <sys/zap.h>
 #include <sys/zio_checksum.h>
+#include <sys/zio_compress.h>
 #include <sys/zfs_znode.h>
 #include <zfs_fletcher.h>
 #include <sys/avl.h>
@@ -1814,6 +1815,7 @@ receive_write_embedded(struct receive_writer_arg *rwa,
     struct drr_write_embedded *drrwe, void *data)
 {
 	dmu_tx_t *tx;
+	dnode_t *dn;
 	int err;
 
 	if (drrwe->drr_offset + drrwe->drr_length < drrwe->drr_offset)
@@ -1825,10 +1827,48 @@ receive_write_embedded(struct receive_writer_arg *rwa,
 	/* BP_EMBEDDED_TYPE_DATA is the only one this record can have */
 	if (drrwe->drr_etype != BP_EMBEDDED_TYPE_DATA)
 		return (EINVAL);
-	if (drrwe->drr_compression >= ZIO_COMPRESS_FUNCTIONS)
-		return (EINVAL);
+
+	/*
+	 * Embedded data is always compressed with a real algorithm:
+	 * zio_write_compress() embeds a block only after compressing it into
+	 * the block pointer, so never with ZIO_COMPRESS_OFF or
+	 * ZIO_COMPRESS_EMPTY, and INHERIT and ON are property values, not
+	 * algorithms. Only an algorithm with a decompressor can be read back.
+	 */
+	if (drrwe->drr_compression >= ZIO_COMPRESS_FUNCTIONS ||
+	    zio_compress_table[drrwe->drr_compression].ci_decompress == NULL)
+		return (SET_ERROR(EINVAL));
+
+	/*
+	 * The sender always sets the length to the embedded BP's logical size
+	 * (dump_write_embedded() is called with blksz == BP_GET_LSIZE(bp)),
+	 * and the payload decompresses into exactly that many bytes.
+	 */
+	if (drrwe->drr_lsize != drrwe->drr_length ||
+	    drrwe->drr_length < SPA_MINBLOCKSIZE ||
+	    drrwe->drr_psize > drrwe->drr_lsize)
+		return (SET_ERROR(EINVAL));
+
 	if (rwa->raw)
 		return (SET_ERROR(EINVAL));
+
+	/*
+	 * The embedded BP replaces exactly one block of the object, so the
+	 * record must cover a whole block. The receive frees and reallocates
+	 * an object whose block size changed (see receive_object()), so a
+	 * stream from a correct sender always matches; reject a record that
+	 * does not, rather than writing a BP whose logical size differs from
+	 * the object's block size.
+	 */
+	err = dnode_hold(rwa->os, drrwe->drr_object, FTAG, &dn);
+	if (err != 0)
+		return (SET_ERROR(EINVAL));
+	if (drrwe->drr_length != dn->dn_datablksz ||
+	    P2PHASE(drrwe->drr_offset, (uint64_t)dn->dn_datablksz) != 0) {
+		dnode_rele(dn, FTAG);
+		return (SET_ERROR(EINVAL));
+	}
+	dnode_rele(dn, FTAG);
 
 	if (drrwe->drr_object > rwa->max_object)
 		rwa->max_object = drrwe->drr_object;
