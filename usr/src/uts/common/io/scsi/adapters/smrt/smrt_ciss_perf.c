@@ -192,6 +192,25 @@ smrt_perf_reply_reset(smrt_t *smrt)
 	smrt->smrt_reply_cycle = 1;
 }
 
+/*
+ * The CISS specification provides a separate field in the Configuration
+ * Table (offset 0x54) for the maximum number of commands that may be
+ * outstanding when using the Performant Transport Method.  If it is zero,
+ * the limit is the same as for the Simple Transport Method (offset 0x20).
+ */
+static uint32_t
+smrt_perf_get_cmdsoutmax(smrt_t *smrt)
+{
+	uint32_t n;
+
+	if ((n = ddi_get32(smrt->smrt_ct_handle,
+	    &smrt->smrt_ct->MaxPerfModeCmdsOutMax)) != 0) {
+		return (n);
+	}
+
+	return (smrt_ctlr_get_cmdsoutmax(smrt));
+}
+
 int
 smrt_ctlr_init_perf(smrt_t *smrt)
 {
@@ -217,7 +236,7 @@ smrt_ctlr_init_perf(smrt_t *smrt)
 	 */
 	smrt_intr_set(smrt, B_FALSE);
 
-	if ((maxcmds = smrt_ctlr_get_cmdsoutmax(smrt)) == 0) {
+	if ((maxcmds = smrt_perf_get_cmdsoutmax(smrt)) == 0) {
 		dev_err(smrt->smrt_dip, CE_WARN, "maximum outstanding "
 		    "commands set to zero");
 		goto fail;
@@ -283,6 +302,15 @@ smrt_ctlr_init_perf(smrt_t *smrt)
 		}
 		ddi_put32(ph, &pc->FetchCount[i], units);
 	}
+	/*
+	 * The CISS specification describes the reply queue as made up of
+	 * 64-bit entries, one per outstanding command, but its table of
+	 * Performant fields calls the size a count of "4-byte nodes".  The
+	 * 4-byte form only applies when short tags (Requested Transport
+	 * Method bit 29) are enabled, which we do not do.  Without short
+	 * tags the controller writes the full 64-bit tag, and the size is
+	 * the number of 64-bit entries, as other CISS drivers program it.
+	 */
 	ddi_put32(ph, &pc->ReplyQueueSize, smrt->smrt_reply_cnt);
 	ddi_put32(ph, &pc->ReplyQueueCount, 1);
 	ddi_put32(ph, &pc->ReplyQueueBankLo, 0);
@@ -318,7 +346,7 @@ smrt_ctlr_init_perf(smrt_t *smrt)
 	 * must honour that.  If it allows more, we stay with the number we
 	 * sized the reply queue for.
 	 */
-	check_again = smrt_ctlr_get_cmdsoutmax(smrt);
+	check_again = smrt_perf_get_cmdsoutmax(smrt);
 	if (check_again != 0 && check_again < smrt->smrt_maxcmds) {
 		dev_err(smrt->smrt_dip, CE_NOTE, "!maximum outstanding "
 		    "commands reduced from %u to %u in performant mode",
