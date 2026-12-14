@@ -276,6 +276,51 @@ smrt_phys_tran_tgt_free(dev_info_t *hba_dip, dev_info_t *tgt_dip,
 }
 
 /*
+ * The SCSI framework keeps a kmem cache of packets for us, as we provide a
+ * tran_setup_pkt(9E) entry point.  Allocating and binding the DMA memory for a
+ * controller command block is expensive, so rather than doing it for every
+ * I/O in tran_setup_pkt(9E) we do it once, when the framework constructs a
+ * cached packet object.  The command block then lives as long as the cached
+ * packet does.
+ */
+static int
+smrt_tran_pkt_constructor(struct scsi_pkt *pkt, scsi_hba_tran_t *tran,
+    int kmflag)
+{
+	smrt_t *smrt = tran->tran_hba_private;
+	smrt_command_scsa_t *smcms = (smrt_command_scsa_t *)pkt->pkt_ha_private;
+	smrt_command_t *smcm;
+	int kmflags = (kmflag & KM_NOSLEEP) != 0 ? KM_NOSLEEP : KM_SLEEP;
+
+	VERIFY(smrt != NULL);
+
+	if ((smcm = smrt_command_alloc(smrt, SMRT_CMDTYPE_SCSA,
+	    kmflags)) == NULL) {
+		smcms->smcms_command = NULL;
+		return (-1);
+	}
+
+	smcm->smcm_scsa = smcms;
+	smcms->smcms_command = smcm;
+	smcms->smcms_pkt = pkt;
+
+	return (0);
+}
+
+static void
+smrt_tran_pkt_destructor(struct scsi_pkt *pkt, scsi_hba_tran_t *tran)
+{
+	_NOTE(ARGUNUSED(tran))
+
+	smrt_command_scsa_t *smcms = (smrt_command_scsa_t *)pkt->pkt_ha_private;
+
+	if (smcms->smcms_command != NULL) {
+		smrt_command_free(smcms->smcms_command);
+		smcms->smcms_command = NULL;
+	}
+}
+
+/*
  * This function is called when the SCSI framework has allocated a packet and
  * our private per-packet object.
  *
@@ -285,19 +330,21 @@ smrt_phys_tran_tgt_free(dev_info_t *hba_dip, dev_info_t *tgt_dip,
  *
  * Status block memory is allocated by the framework because we passed
  * SCSI_HBA_TRAN_SCB to scsi_hba_attach_setup(9F).
+ *
+ * The controller command block was allocated when the packet was constructed
+ * (see smrt_tran_pkt_constructor()), so here we need only reset it.
  */
 static int
 smrt_tran_setup_pkt(struct scsi_pkt *pkt, int (*callback)(caddr_t),
     caddr_t arg)
 {
-	_NOTE(ARGUNUSED(arg))
+	_NOTE(ARGUNUSED(callback, arg))
 
 	struct scsi_device *sd;
 	smrt_target_t *smtg;
 	smrt_t *smrt;
 	smrt_command_t *smcm;
 	smrt_command_scsa_t *smcms;
-	int kmflags = callback == SLEEP_FUNC ? KM_SLEEP : KM_NOSLEEP;
 
 	sd = scsi_address_device(&pkt->pkt_address);
 	VERIFY(sd != NULL);
@@ -306,6 +353,9 @@ smrt_tran_setup_pkt(struct scsi_pkt *pkt, int (*callback)(caddr_t),
 	smrt = smtg->smtg_ctlr;
 	VERIFY(smrt != NULL);
 	smcms = (smrt_command_scsa_t *)pkt->pkt_ha_private;
+	smcm = smcms->smcms_command;
+	VERIFY(smcm != NULL);
+	VERIFY3P(smcm->smcm_ctlr, ==, smrt);
 
 	/*
 	 * Check that we have enough space in the command object for the
@@ -322,15 +372,11 @@ smrt_tran_setup_pkt(struct scsi_pkt *pkt, int (*callback)(caddr_t),
 	}
 
 	/*
-	 * Allocate our command block:
+	 * Reset our pre-allocated command block:
 	 */
-	if ((smcm = smrt_command_alloc(smrt, SMRT_CMDTYPE_SCSA,
-	    kmflags)) == NULL) {
-		return (-1);
-	}
-	smcm->smcm_scsa = smcms;
-	smcms->smcms_command = smcm;
-	smcms->smcms_pkt = pkt;
+	smrt_command_reinit_scsa(smcm);
+	VERIFY3P(smcm->smcm_scsa, ==, smcms);
+	VERIFY3P(smcms->smcms_pkt, ==, pkt);
 
 	pkt->pkt_cdbp = &smcm->smcm_va_cmd->Request.CDB[0];
 	smcm->smcm_va_cmd->Request.CDBLen = pkt->pkt_cdblen;
@@ -347,7 +393,12 @@ smrt_tran_teardown_pkt(struct scsi_pkt *pkt)
 	    pkt->pkt_ha_private;
 	smrt_command_t *smcm = smcms->smcms_command;
 
-	smrt_command_free(smcm);
+	/*
+	 * The command block is retained with the cached packet and released in
+	 * smrt_tran_pkt_destructor().  Make sure that the controller is done
+	 * with it.
+	 */
+	VERIFY(!(smcm->smcm_status & SMRT_CMD_STATUS_INFLIGHT));
 
 	pkt->pkt_cdbp = NULL;
 }
@@ -595,11 +646,26 @@ smrt_tran_start(struct scsi_address *sa, struct scsi_pkt *pkt)
 	pkt->pkt_state = 0;
 
 	/*
+	 * Target drivers (e.g., sd(4D)) reuse the same packet when retrying a
+	 * command.  Clear any SCSI status and sense data left over from a
+	 * previous attempt so that a successful retry is not mistaken for
+	 * another CHECK CONDITION.  Likewise, clear the error information
+	 * block so that no stale residual or status from an earlier attempt
+	 * can be observed.
+	 */
+	if (pkt->pkt_scbp != NULL && pkt->pkt_scblen > 0) {
+		bzero(pkt->pkt_scbp, pkt->pkt_scblen);
+	}
+	bzero(smcm->smcm_va_err, sizeof (ErrorInfo_t));
+
+	/*
 	 * If this SCSI packet has a timeout, configure an appropriate
 	 * expiry time:
 	 */
 	if (pkt->pkt_time != 0) {
 		smcm->smcm_expiry = gethrtime() + pkt->pkt_time * NANOSEC;
+	} else {
+		smcm->smcm_expiry = 0;
 	}
 
 	/*
@@ -625,15 +691,36 @@ smrt_tran_start(struct scsi_address *sa, struct scsi_pkt *pkt)
 
 	smrt->smrt_stats.smrts_tran_starts++;
 	if ((r = smrt_submit(smrt, smcm)) != 0) {
+		boolean_t busy;
+
+		/*
+		 * EAGAIN means the controller queue is full; this is entirely
+		 * expected under heavy load and the target driver will retry.
+		 *
+		 * EIO means the controller is not RUNNING, which happens while
+		 * a controller reset (and the subsequent rediscovery) is in
+		 * progress.  Unless we are detaching or panicking, ask the
+		 * target driver to retry later instead of failing the I/O
+		 * outright, which would otherwise surface as hard errors (and
+		 * e.g. faulted ZFS vdevs) for a transient condition.
+		 */
+		busy = (r == EAGAIN) || (r == EIO && !ddi_in_panic() &&
+		    !(smrt->smrt_status & SMRT_CTLR_STATUS_DETACHING));
+		if (busy) {
+			smrt->smrt_stats.smrts_tran_busy++;
+		}
 		mutex_exit(&smrt->smrt_mutex);
 
-		dev_err(smrt->smrt_dip, CE_WARN, "smrt_submit failed %d", r);
+		if (!busy) {
+			dev_err(smrt->smrt_dip, CE_WARN, "!smrt_submit failed "
+			    "%d", r);
+		}
 
 		/*
 		 * Inform the SCSI framework that we could not submit
 		 * the command.
 		 */
-		return (r == EAGAIN ? TRAN_BUSY : TRAN_FATAL_ERROR);
+		return (busy ? TRAN_BUSY : TRAN_FATAL_ERROR);
 	}
 
 	/*
@@ -728,6 +815,7 @@ skip_check:
 		dev_err(smrt->smrt_dip, CE_WARN, "controller ping timed out");
 		smcm->smcm_status |= SMRT_CMD_STATUS_ABANDONED;
 		smcm->smcm_status &= ~SMRT_CMD_STATUS_POLLED;
+		smcm->smcm_expiry = 0;
 
 	} else if ((smcm->smcm_status & SMRT_CMD_STATUS_RESET_SENT) ||
 	    (smcm->smcm_status & SMRT_CMD_STATUS_ERROR)) {
@@ -796,6 +884,7 @@ smrt_tran_abort(struct scsi_address *sa, struct scsi_pkt *pkt)
 	smrt_t *smrt;
 	smrt_command_t *smcm = NULL;
 	smrt_command_t *abort_smcm;
+	int r;
 
 	sd = scsi_address_device(sa);
 	VERIFY(sd != NULL);
@@ -852,6 +941,7 @@ smrt_tran_abort(struct scsi_address *sa, struct scsi_pkt *pkt)
 	 * Submit the abort message to the controller.
 	 */
 	abort_smcm->smcm_status |= SMRT_CMD_STATUS_POLLED;
+	abort_smcm->smcm_expiry = gethrtime() + SMRT_ABORT_TIMEOUT * NANOSEC;
 	if (smrt_submit(smrt, abort_smcm) != 0) {
 		goto fail;
 	}
@@ -872,11 +962,23 @@ smrt_tran_abort(struct scsi_address *sa, struct scsi_pkt *pkt)
 	}
 
 	/*
-	 * Poll for completion of the abort message.  Note that this function
-	 * only fails if we set a timeout on the command, which we have not
-	 * done.
+	 * Poll for completion of the abort message.  If the controller does
+	 * not respond to the abort itself in a timely fashion, we must not
+	 * wait forever: abandon the abort message (it will be freed when it
+	 * eventually completes or the controller is reset) and report failure
+	 * so that the framework may escalate to a reset.
 	 */
-	VERIFY0(smrt_poll_for(smrt, abort_smcm));
+	if ((r = smrt_poll_for(smrt, abort_smcm)) != 0) {
+		VERIFY3S(r, ==, ETIMEDOUT);
+		VERIFY0(abort_smcm->smcm_status & SMRT_CMD_STATUS_POLL_COMPLETE);
+
+		dev_err(smrt->smrt_dip, CE_WARN, "abort message timed out");
+		abort_smcm->smcm_status |= SMRT_CMD_STATUS_ABANDONED;
+		abort_smcm->smcm_status &= ~SMRT_CMD_STATUS_POLLED;
+		abort_smcm->smcm_expiry = 0;
+		mutex_exit(&smrt->smrt_mutex);
+		return (0);
+	}
 
 	if ((abort_smcm->smcm_status & SMRT_CMD_STATUS_RESET_SENT) ||
 	    (abort_smcm->smcm_status & SMRT_CMD_STATUS_ERROR)) {
@@ -955,7 +1057,20 @@ smrt_hba_complete_status(smrt_command_t *smcm)
 		 */
 		sense_len = ei->SenseLen;
 	}
+	if (sense_len > sizeof (ei->SenseInfo)) {
+		/*
+		 * Never copy more than the controller's sense buffer holds,
+		 * regardless of the length it reported.
+		 */
+		sense_len = sizeof (ei->SenseInfo);
+	}
 	bcopy(ei->SenseInfo, &sts->sts_sensedata, sense_len);
+	if (sense_len < sizeof (struct scsi_extended_sense)) {
+		sts->sts_rqpkt_resid = sizeof (struct scsi_extended_sense) -
+		    sense_len;
+	} else {
+		sts->sts_rqpkt_resid = 0;
+	}
 
 	pkt->pkt_state |= STATE_ARQ_DONE;
 	return;
@@ -996,19 +1111,20 @@ smrt_hba_complete(smrt_command_t *smcm)
 
 	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
 
-	pkt->pkt_resid = ei->ResidualCnt;
-
 	/*
 	 * Check if the controller was reset while this packet was in flight.
+	 * In this case the controller has not written any completion status,
+	 * so we can say nothing about how much (if any) data was transferred.
 	 */
 	if (smcm->smcm_status & SMRT_CMD_STATUS_RESET_SENT) {
-		if (pkt->pkt_reason != CMD_CMPLT) {
+		if (pkt->pkt_reason == CMD_CMPLT) {
 			/*
 			 * If another error status has already been written,
 			 * do not overwrite it.
 			 */
 			pkt->pkt_reason = CMD_RESET;
 		}
+		pkt->pkt_resid = pkt->pkt_dma_len;
 		pkt->pkt_statistics |= STAT_BUS_RESET | STAT_DEV_RESET;
 		goto finish;
 	}
@@ -1020,11 +1136,15 @@ smrt_hba_complete(smrt_command_t *smcm)
 		 * As per the specification, if an error was not signalled
 		 * by the controller through the CISS transport method,
 		 * the error information (including CommandStatus) has not
-		 * been written and should not be checked.
+		 * been written and should not be checked.  This includes the
+		 * residual count: the full transfer was completed.
 		 */
+		pkt->pkt_resid = 0;
 		pkt->pkt_state |= STATE_XFERRED_DATA | STATE_GOT_STATUS;
 		goto finish;
 	}
+
+	pkt->pkt_resid = ei->ResidualCnt;
 
 	/*
 	 * Check the completion status to determine what befell this request.
@@ -1116,7 +1236,6 @@ smrt_hba_complete(smrt_command_t *smcm)
 		} else {
 			pkt->pkt_reason = CMD_ABORTED;
 		}
-		pkt->pkt_state |= STATE_XFERRED_DATA | STATE_GOT_STATUS;
 		pkt->pkt_statistics |= STAT_ABORTED;
 		break;
 
@@ -1309,6 +1428,8 @@ smrt_ctrl_hba_setup(smrt_t *smrt)
 
 	tran->tran_setup_pkt = smrt_tran_setup_pkt;
 	tran->tran_teardown_pkt = smrt_tran_teardown_pkt;
+	tran->tran_pkt_constructor = smrt_tran_pkt_constructor;
+	tran->tran_pkt_destructor = smrt_tran_pkt_destructor;
 	tran->tran_hba_len = sizeof (smrt_command_scsa_t);
 	tran->tran_interconnect_type = INTERCONNECT_SAS;
 

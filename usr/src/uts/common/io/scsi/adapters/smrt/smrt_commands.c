@@ -280,6 +280,41 @@ smrt_command_attach_internal(smrt_t *smrt, smrt_command_t *smcm, size_t len,
 	return (0);
 }
 
+/*
+ * Return a pre-allocated SCSA command object to a pristine state so that it
+ * may be used for a new SCSI packet.  This allows command objects (and their
+ * DMA resources) to be cached with the SCSA packet rather than allocated and
+ * bound for every I/O.  The caller must guarantee that the command is not
+ * visible to the rest of the driver: it must not be inflight, nor on the
+ * finish or abort queues.
+ */
+void
+smrt_command_reinit_scsa(smrt_command_t *smcm)
+{
+	VERIFY3S(smcm->smcm_type, ==, SMRT_CMDTYPE_SCSA);
+	VERIFY(!(smcm->smcm_status & SMRT_CMD_STATUS_INFLIGHT));
+	VERIFY(!list_link_active(&smcm->smcm_link_abort));
+	VERIFY(!list_link_active(&smcm->smcm_link_finish));
+
+	smcm->smcm_status = 0;
+	smcm->smcm_tag = 0;
+	smcm->smcm_target = NULL;
+	smcm->smcm_expiry = 0;
+	smcm->smcm_time_submit = 0;
+	smcm->smcm_time_complete = 0;
+	smcm->smcm_abort_time = 0;
+	smcm->smcm_abort_tag = 0;
+
+	/*
+	 * Clear the command block and the error information block, then
+	 * restore the error descriptor which points at the latter.
+	 */
+	bzero(smcm->smcm_va_cmd, sizeof (CommandList_t));
+	bzero(smcm->smcm_va_err, sizeof (ErrorInfo_t));
+	smcm->smcm_va_cmd->ErrDesc.Addr = smcm->smcm_pa_err;
+	smcm->smcm_va_cmd->ErrDesc.Len = sizeof (ErrorInfo_t);
+}
+
 void
 smrt_command_reuse(smrt_command_t *smcm)
 {
