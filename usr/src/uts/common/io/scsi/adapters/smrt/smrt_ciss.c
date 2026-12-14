@@ -144,6 +144,7 @@
 
 static int smrt_ctlr_versions(smrt_t *, uint16_t, smrt_versions_t *);
 static void smrt_discover(void *);
+static void smrt_reset_task(void *);
 
 /*
  * The maximum number of seconds to wait for the controller to come online.
@@ -157,6 +158,16 @@ unsigned smrt_ciss_init_time = 90;
  * periodic.
  */
 uint_t smrt_event_intervention_threshold = 1000;
+
+/*
+ * The number of seconds we will wait for a command to complete after we have
+ * sent an abort message for it.  Commands that remain outstanding beyond this
+ * point would otherwise never be returned to the target driver, hanging I/O
+ * indefinitely.  Once this time has elapsed we escalate to a controller soft
+ * reset, which fails back all outstanding commands so that the target driver
+ * may retry them.  A value of zero disables this escalation.
+ */
+uint_t smrt_abort_escalate_time = 60;
 
 /*
  * Converts a LUN Address to a BMIC Identifier.  The BMIC Identifier is used
@@ -347,6 +358,8 @@ void
 smrt_periodic(void *arg)
 {
 	smrt_t *smrt = arg;
+	hrtime_t now = gethrtime();
+	boolean_t need_reset = B_FALSE;
 
 	mutex_enter(&smrt->smrt_mutex);
 
@@ -403,8 +416,18 @@ smrt_periodic(void *arg)
 		if (smcm->smcm_status & SMRT_CMD_STATUS_ABORT_SENT) {
 			/*
 			 * This command has been aborted; either it will
-			 * complete or the controller will be reset.
+			 * complete or the controller will be reset.  If the
+			 * controller has not honoured the abort in a
+			 * reasonable time, request a reset so that the
+			 * command (and any others stuck behind it) can be
+			 * returned to the target driver.
 			 */
+			if (smrt_abort_escalate_time != 0 &&
+			    smcm->smcm_abort_time != 0 &&
+			    now > smcm->smcm_abort_time +
+			    (hrtime_t)smrt_abort_escalate_time * NANOSEC) {
+				need_reset = B_TRUE;
+			}
 			continue;
 		}
 
@@ -422,7 +445,7 @@ smrt_periodic(void *arg)
 			continue;
 		}
 
-		if (gethrtime() > smcm->smcm_expiry) {
+		if (now > smcm->smcm_expiry) {
 			list_insert_tail(&smrt->smrt_abortq, smcm);
 			smcm->smcm_status |= SMRT_CMD_STATUS_TIMEOUT;
 		}
@@ -432,6 +455,26 @@ smrt_periodic(void *arg)
 	 * Process the abort queue.
 	 */
 	(void) smrt_process_abortq(smrt);
+
+	/*
+	 * If a command has failed to complete even after being aborted, the
+	 * controller is not making progress on it.  Kick off a soft reset from
+	 * the reset task queue; we cannot block in the periodic routine.
+	 */
+	if (need_reset &&
+	    !(smrt->smrt_status & (SMRT_CTLR_RESET_REQUESTED |
+	    SMRT_CTLR_STATUS_RESETTING | SMRT_CTLR_STATUS_DETACHING)) &&
+	    smrt->smrt_reset_taskq != NULL) {
+		if (ddi_taskq_dispatch(smrt->smrt_reset_taskq, smrt_reset_task,
+		    smrt, DDI_NOSLEEP) == DDI_SUCCESS) {
+			smrt->smrt_status |= SMRT_CTLR_RESET_REQUESTED;
+			smrt->smrt_stats.smrts_abort_timeouts++;
+			dev_err(smrt->smrt_dip, CE_WARN, "command(s) did not "
+			    "complete within %u seconds of being aborted; "
+			    "requesting controller reset",
+			    smrt_abort_escalate_time);
+		}
+	}
 
 	/*
 	 * Check if we have an outstanding event intervention request.  Note,
@@ -1379,13 +1422,13 @@ skip_check:
 	if ((smcm = smrt_command_alloc(smrt, SMRT_CMDTYPE_INTERNAL,
 	    KM_NOSLEEP)) == NULL) {
 		mutex_enter(&smrt->smrt_mutex);
-		return (ENOMEM);
+		goto nomem;
 	}
 	if ((smcm_nop = smrt_command_alloc(smrt, SMRT_CMDTYPE_INTERNAL,
 	    KM_NOSLEEP)) == NULL) {
 		smrt_command_free(smcm);
 		mutex_enter(&smrt->smrt_mutex);
-		return (ENOMEM);
+		goto nomem;
 	}
 	mutex_enter(&smrt->smrt_mutex);
 
@@ -1591,6 +1634,41 @@ skip_check:
 	smrt_command_free(smcm_nop);
 	mutex_enter(&smrt->smrt_mutex);
 	return (0);
+
+nomem:
+	/*
+	 * We could not allocate the commands required to perform the reset.
+	 * The controller has not been touched, so clear the resetting state
+	 * and wake any waiters; otherwise they (and all future I/O) would wait
+	 * forever for a reset that will never happen.
+	 */
+	dev_err(smrt->smrt_dip, CE_WARN, "controller reset failed: could not "
+	    "allocate commands");
+	if (!ddi_in_panic()) {
+		smrt->smrt_status &= ~SMRT_CTLR_STATUS_RESETTING;
+		cv_broadcast(&smrt->smrt_cv_finishq);
+	}
+	return (ENOMEM);
+}
+
+/*
+ * Perform a controller reset requested by the periodic routine.
+ */
+static void
+smrt_reset_task(void *arg)
+{
+	smrt_t *smrt = arg;
+
+	mutex_enter(&smrt->smrt_mutex);
+	if ((smrt->smrt_status & SMRT_CTLR_STATUS_DETACHING) == 0 &&
+	    (smrt->smrt_status & SMRT_CTLR_STATUS_RUNNING) != 0) {
+		if (smrt_ctlr_reset(smrt) != 0) {
+			dev_err(smrt->smrt_dip, CE_WARN, "requested controller "
+			    "reset failed");
+		}
+	}
+	smrt->smrt_status &= ~SMRT_CTLR_RESET_REQUESTED;
+	mutex_exit(&smrt->smrt_mutex);
 }
 
 int

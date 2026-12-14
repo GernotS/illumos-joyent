@@ -77,6 +77,7 @@ typedef enum smrt_init_level {
 	SMRT_INITLEVEL_MUTEX =			(0x1 << 8),
 	SMRT_INITLEVEL_TASKQ =			(0x1 << 9),
 	SMRT_INITLEVEL_ASYNC_EVENT =		(0x1 << 10),
+	SMRT_INITLEVEL_RESET_TASKQ =		(0x1 << 11),
 } smrt_init_level_t;
 
 /*
@@ -149,6 +150,13 @@ typedef enum smrt_ctlr_mode {
 #define	SMRT_ASYNC_CANCEL_TIMEOUT		60
 
 /*
+ * When we explicitly abort a single command (either because it timed out or
+ * because the SCSI framework asked us to), we wait at most this many seconds
+ * for the abort message itself to complete.
+ */
+#define	SMRT_ABORT_TIMEOUT			30
+
+/*
  * HP PCI vendor ID and Generation 9 device ID. Used to identify generations of
  * supported controllers.
  */
@@ -192,6 +200,14 @@ typedef enum smrt_controller_status {
 	SMRT_CTLR_DISCOVERY_RUNNING =		(0x1 << 5),
 	SMRT_CTLR_DISCOVERY_PERIODIC =		(0x1 << 6),
 	SMRT_CTLR_DISCOVERY_REQUIRED =		(0x1 << 7),
+
+	/*
+	 * A controller reset has been requested by the periodic routine
+	 * because a command did not complete even after an abort message was
+	 * sent for it.  The reset is performed asynchronously from the reset
+	 * task queue.
+	 */
+	SMRT_CTLR_RESET_REQUESTED =		(0x1 << 8),
 } smrt_controller_status_t;
 
 #define	SMRT_CTLR_DISCOVERY_MASK	(SMRT_CTLR_DISCOVERY_REQUESTED | \
@@ -210,6 +226,8 @@ typedef struct smrt_stats {
 	uint64_t smrts_events_errors;
 	uint64_t smrts_events_intervened;
 	uint64_t smrts_discovery_tq_errors;
+	uint64_t smrts_tran_busy;
+	uint64_t smrts_abort_timeouts;
 } smrt_stats_t;
 
 typedef struct smrt_versions {
@@ -322,6 +340,12 @@ struct smrt {
 	hrtime_t smrt_last_phys_discovery;
 	hrtime_t smrt_last_log_discovery;
 	uint64_t smrt_discover_gen;
+
+	/*
+	 * Task queue used to perform controller resets requested by the
+	 * periodic routine (e.g., when an abort message is not honoured).
+	 */
+	ddi_taskq_t *smrt_reset_taskq;
 
 	/*
 	 * Controller interrupt handler registration.
@@ -711,6 +735,7 @@ int smrt_command_attach_internal(smrt_t *, smrt_command_t *, size_t,
 void smrt_command_free(smrt_command_t *);
 smrt_command_t *smrt_lookup_inflight(smrt_t *, uint32_t);
 void smrt_command_reuse(smrt_command_t *);
+void smrt_command_reinit_scsa(smrt_command_t *);
 
 /*
  * Device message construction routines.
