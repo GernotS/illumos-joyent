@@ -170,6 +170,13 @@ uint_t smrt_event_intervention_threshold = 1000;
 uint_t smrt_abort_escalate_time = 60;
 
 /*
+ * Set to a non-zero value to prevent the use of the Performant Transport
+ * Method, even where the controller supports it.  The Simple Transport Method
+ * will be used instead.
+ */
+int smrt_force_simple = 0;
+
+/*
  * Converts a LUN Address to a BMIC Identifier.  The BMIC Identifier is used
  * when performing various physical commands and generally should stay the same
  * for a given device across inserts and removals; however, not across
@@ -496,15 +503,20 @@ smrt_periodic(void *arg)
 	mutex_exit(&smrt->smrt_mutex);
 }
 
-int
-smrt_retrieve(smrt_t *smrt)
+/*
+ * Fetch a single completion from the controller using the active transport
+ * method.  Returns B_TRUE and the raw tag value (as written to the Outbound
+ * Post Queue or reply queue) if a completion was retrieved.
+ */
+static boolean_t
+smrt_fetch(smrt_t *smrt, uint32_t *raw)
 {
-	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
-
 	switch (smrt->smrt_ctlr_mode) {
 	case SMRT_CTLR_MODE_SIMPLE:
-		smrt_retrieve_simple(smrt);
-		return (DDI_SUCCESS);
+		return (smrt_fetch_simple(smrt, raw));
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		return (smrt_fetch_perf(smrt, raw));
 
 	case SMRT_CTLR_MODE_UNKNOWN:
 		break;
@@ -512,6 +524,134 @@ smrt_retrieve(smrt_t *smrt)
 
 	panic("unknown controller mode");
 	/* LINTED: E_FUNC_NO_RET_VAL */
+}
+
+static void
+smrt_post(smrt_t *smrt, smrt_command_t *smcm)
+{
+	switch (smrt->smrt_ctlr_mode) {
+	case SMRT_CTLR_MODE_SIMPLE:
+		smrt_submit_simple(smrt, smcm);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		smrt_submit_perf(smrt, smcm);
+		return;
+
+	case SMRT_CTLR_MODE_UNKNOWN:
+		break;
+	}
+
+	panic("unknown controller mode");
+}
+
+/*
+ * Collect all pending command completions from the controller, moving each
+ * completed command from the inflight tree to the completion queue.
+ */
+void
+smrt_retrieve(smrt_t *smrt)
+{
+	uint32_t raw;
+
+	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
+
+	while (smrt_fetch(smrt, &raw)) {
+		uint32_t tag = CISS_OPQ_READ_TAG(raw);
+		smrt_command_t *smcm;
+
+		if ((smcm = smrt_lookup_inflight(smrt, tag)) == NULL) {
+			dev_err(smrt->smrt_dip, CE_WARN, "spurious tag %x",
+			    tag);
+			continue;
+		}
+
+		avl_remove(&smrt->smrt_inflight, smcm);
+		smcm->smcm_status &= ~SMRT_CMD_STATUS_INFLIGHT;
+		if (CISS_OPQ_READ_ERROR(raw) != 0) {
+			smcm->smcm_status |= SMRT_CMD_STATUS_ERROR;
+		}
+		smcm->smcm_time_complete = gethrtime();
+
+		/*
+		 * Push this command onto the completion queue.
+		 */
+		list_insert_tail(&smrt->smrt_finishq, smcm);
+	}
+}
+
+/*
+ * Submit a command during controller initialisation, before the driver is
+ * RUNNING and before interrupts are enabled, and poll for its completion.  The
+ * command must be a PREINIT command, which uses a fixed tag and is not tracked
+ * in the inflight tree.
+ */
+int
+smrt_preinit_command(smrt_t *smrt, smrt_command_t *smcm)
+{
+	VERIFY(smrt->smrt_ctlr_mode != SMRT_CTLR_MODE_UNKNOWN);
+	VERIFY(!(smrt->smrt_status & SMRT_CTLR_STATUS_RUNNING));
+	VERIFY(smcm->smcm_type == SMRT_CMDTYPE_PREINIT);
+	VERIFY(smcm->smcm_status & SMRT_CMD_STATUS_POLLED);
+	VERIFY3U(smcm->smcm_tag, ==, SMRT_PRE_TAG_NUMBER);
+
+	/*
+	 * Submit this command to the controller.
+	 */
+	if (ddi_dma_sync(smcm->smcm_contig.smdma_dma_handle, 0, 0,
+	    DDI_DMA_SYNC_FORDEV) != DDI_SUCCESS) {
+		dev_err(smrt->smrt_dip, CE_WARN, "DMA sync failure");
+		return (EIO);
+	}
+	smcm->smcm_status |= SMRT_CMD_STATUS_INFLIGHT;
+	smrt_post(smrt, smcm);
+
+	/*
+	 * Poll the controller for completions until we see the command we just
+	 * sent, or the timeout expires.
+	 */
+	for (;;) {
+		uint32_t raw, tag;
+
+		if (smcm->smcm_expiry != 0) {
+			/*
+			 * This command has an expiry time.  Check to see
+			 * if it has already passed:
+			 */
+			if (smcm->smcm_expiry < gethrtime()) {
+				return (ETIMEDOUT);
+			}
+		}
+
+		if (!smrt_fetch(smrt, &raw)) {
+			if (ddi_in_panic()) {
+				drv_usecwait(10 * 1000);
+			} else {
+				delay(drv_usectohz(10 * 1000));
+			}
+			continue;
+		}
+
+		if ((tag = CISS_OPQ_READ_TAG(raw)) != SMRT_PRE_TAG_NUMBER) {
+			dev_err(smrt->smrt_dip, CE_WARN, "unexpected tag 0x%x"
+			    " completed during driver init", tag);
+			continue;
+		}
+
+		smcm->smcm_status &= ~SMRT_CMD_STATUS_INFLIGHT;
+		if (CISS_OPQ_READ_ERROR(raw) != 0) {
+			smcm->smcm_status |= SMRT_CMD_STATUS_ERROR;
+		}
+		smcm->smcm_time_complete = gethrtime();
+		smcm->smcm_status |= SMRT_CMD_STATUS_POLL_COMPLETE;
+
+		if (ddi_dma_sync(smcm->smcm_contig.smdma_dma_handle, 0, 0,
+		    DDI_DMA_SYNC_FORCPU) != DDI_SUCCESS) {
+			dev_err(smrt->smrt_dip, CE_WARN, "DMA sync failure");
+			return (EIO);
+		}
+		return (0);
+	}
 }
 
 /*
@@ -631,16 +771,8 @@ smrt_submit(smrt_t *smrt, smrt_command_t *smcm)
 
 	smcm->smcm_time_submit = gethrtime();
 
-	switch (smrt->smrt_ctlr_mode) {
-	case SMRT_CTLR_MODE_SIMPLE:
-		smrt_submit_simple(smrt, smcm);
-		return (0);
-
-	case SMRT_CTLR_MODE_UNKNOWN:
-		break;
-	}
-	panic("unknown controller mode");
-	/* LINTED: E_FUNC_NO_RET_VAL */
+	smrt_post(smrt, smcm);
+	return (0);
 }
 
 static void
@@ -861,7 +993,7 @@ smrt_poll_for(smrt_t *smrt, smrt_command_t *smcm)
 			 * aggrevating the controller while we're trying to
 			 * dump.
 			 */
-			(void) smrt_retrieve(smrt);
+			smrt_retrieve(smrt);
 			smrt_process_finishq(smrt);
 			drv_usecwait(100);
 			continue;
@@ -906,6 +1038,15 @@ smrt_intr_set(smrt_t *smrt, boolean_t enabled)
 			imr &= ~CISS_IMR_BIT_SIMPLE_INTR_DISABLE;
 		} else {
 			imr |= CISS_IMR_BIT_SIMPLE_INTR_DISABLE;
+		}
+		smrt_put32(smrt, CISS_I2O_INTERRUPT_MASK, imr);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		if (enabled) {
+			imr &= ~CISS_IMR_BIT_PERF_INTR_DISABLE;
+		} else {
+			imr |= CISS_IMR_BIT_PERF_INTR_DISABLE;
 		}
 		smrt_put32(smrt, CISS_I2O_INTERRUPT_MASK, imr);
 		return;
@@ -962,7 +1103,8 @@ smrt_cfgtbl_flush(smrt_t *smrt)
 int
 smrt_cfgtbl_transport_has_support(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	/*
 	 * Read the current value of the "Supported Transport Methods" field in
@@ -988,7 +1130,8 @@ smrt_cfgtbl_transport_has_support(smrt_t *smrt, int xport)
 void
 smrt_cfgtbl_transport_set(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	ddi_put32(smrt->smrt_ct_handle, &smrt->smrt_ct->TransportRequest,
 	    xport);
@@ -997,7 +1140,8 @@ smrt_cfgtbl_transport_set(smrt_t *smrt, int xport)
 int
 smrt_cfgtbl_transport_confirm(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	/*
 	 * Read the current value of the TransportActive field in the
@@ -1073,11 +1217,39 @@ smrt_ctlr_init(smrt_t *smrt)
 	}
 
 	/*
-	 * Initialise an appropriate Transport Method.  For now, this driver
-	 * only supports the "Simple" method.
+	 * Initialise an appropriate Transport Method.  We prefer the
+	 * "Performant" method where the controller supports it, falling back
+	 * to the "Simple" method otherwise.
+	 *
+	 * The first time through (during attach), we record the method we
+	 * selected.  When reinitialising after a controller reset, we insist
+	 * on the same method: the interrupt type and handler were chosen to
+	 * suit it.
 	 */
-	if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
-		return (e);
+	switch (smrt->smrt_ctlr_mode_pref) {
+	case SMRT_CTLR_MODE_UNKNOWN:
+		if (smrt_force_simple == 0 &&
+		    smrt_ctlr_init_perf(smrt) == DDI_SUCCESS) {
+			smrt->smrt_ctlr_mode_pref = SMRT_CTLR_MODE_PERFORMANT;
+			break;
+		}
+		if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		smrt->smrt_ctlr_mode_pref = SMRT_CTLR_MODE_SIMPLE;
+		break;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		if ((e = smrt_ctlr_init_perf(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		break;
+
+	case SMRT_CTLR_MODE_SIMPLE:
+		if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		break;
 	}
 
 	/*
@@ -1106,8 +1278,10 @@ smrt_ctlr_init(smrt_t *smrt)
 		return (DDI_FAILURE);
 	}
 
-	dev_err(smrt->smrt_dip, CE_NOTE, "!firmware rev %s",
-	    smrt->smrt_versions.smrtv_firmware_rev);
+	dev_err(smrt->smrt_dip, CE_NOTE, "!firmware rev %s, %s transport, "
+	    "%u max commands", smrt->smrt_versions.smrtv_firmware_rev,
+	    smrt->smrt_ctlr_mode == SMRT_CTLR_MODE_PERFORMANT ? "performant" :
+	    "simple", smrt->smrt_maxcmds);
 
 	return (DDI_SUCCESS);
 }
@@ -1120,6 +1294,10 @@ smrt_ctlr_teardown(smrt_t *smrt)
 	switch (smrt->smrt_ctlr_mode) {
 	case SMRT_CTLR_MODE_SIMPLE:
 		smrt_ctlr_teardown_simple(smrt);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		smrt_ctlr_teardown_perf(smrt);
 		return;
 
 	case SMRT_CTLR_MODE_UNKNOWN:
@@ -1281,8 +1459,10 @@ smrt_ctlr_identify(smrt_t *smrt, uint16_t timeout,
 	 */
 	smcm->smcm_status |= SMRT_CMD_STATUS_POLLED;
 	smcm->smcm_expiry = gethrtime() + timeout * NANOSEC;
-	if ((r = smrt_preinit_command_simple(smrt, smcm)) != 0) {
-		VERIFY3S(r, ==, ETIMEDOUT);
+	if ((r = smrt_preinit_command(smrt, smcm)) != 0) {
+		if (r != ETIMEDOUT) {
+			goto out;
+		}
 		VERIFY0(smcm->smcm_status & SMRT_CMD_STATUS_POLL_COMPLETE);
 
 		/*
@@ -1291,9 +1471,12 @@ smrt_ctlr_identify(smrt_t *smrt, uint16_t timeout,
 		 * The command was created with the PREINIT type, so it
 		 * does not appear in the global command tracking list.
 		 * In order to avoid problems with DMA from the controller,
-		 * we have to leak the command allocation.
+		 * we have to leak the command allocation.  For the same
+		 * reason, the controller may yet write a completion to the
+		 * Performant reply queue, so it must not be freed either.
 		 */
 		smcm = NULL;
+		smrt->smrt_reply_leak = B_TRUE;
 		goto out;
 	}
 
@@ -1526,7 +1709,7 @@ skip_check:
 	 */
 	VERIFY(smcm_nop->smcm_status & SMRT_CMD_STATUS_INFLIGHT);
 	for (unsigned i = 0; i < 600; i++) {
-		smrt_retrieve_simple(smrt);
+		smrt_retrieve(smrt);
 
 		if (!(smcm_nop->smcm_status & SMRT_CMD_STATUS_INFLIGHT)) {
 			/*

@@ -970,7 +970,8 @@ smrt_tran_abort(struct scsi_address *sa, struct scsi_pkt *pkt)
 	 */
 	if ((r = smrt_poll_for(smrt, abort_smcm)) != 0) {
 		VERIFY3S(r, ==, ETIMEDOUT);
-		VERIFY0(abort_smcm->smcm_status & SMRT_CMD_STATUS_POLL_COMPLETE);
+		VERIFY0(abort_smcm->smcm_status &
+		    SMRT_CMD_STATUS_POLL_COMPLETE);
 
 		dev_err(smrt->smrt_dip, CE_WARN, "abort message timed out");
 		abort_smcm->smcm_status |= SMRT_CMD_STATUS_ABANDONED;

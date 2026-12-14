@@ -143,6 +143,12 @@ extern "C" {
 #define	CISS_ODR_BIT_LOCKUP			(1UL << 1)
 
 /*
+ * Value written to the Outbound Doorbell Clear Register to acknowledge a
+ * Performant Transport Method interrupt when using fixed interrupts.
+ */
+#define	CISS_ODC_BIT_PERF_CLEAR			(1UL << 0)
+
+/*
  * Inbound Doorbell Register Values.
  *
  * These are written to and read from the Inbound Doorbell Register
@@ -159,6 +165,14 @@ extern "C" {
  * set to 0.
  */
 #define	CISS_IMR_BIT_SIMPLE_INTR_DISABLE	(1UL << 3)
+
+/*
+ * In the Performant Transport Method, the reply queue interrupt is controlled
+ * by the two outbound post queue bits (which differ between controller
+ * generations), as well as the MSI enable bit.
+ */
+#define	CISS_IMR_BIT_PERF_INTR_DISABLE		((1UL << 3) | (1UL << 2) | \
+	(1UL << 0))
 
 /*
  * Interrupt Status Register Values.
@@ -194,6 +208,36 @@ extern "C" {
  */
 #define	CISS_OPQ_READ_TAG(x)			((x) >> 2)
 #define	CISS_OPQ_READ_ERROR(x)			((x) & (1UL << 1))
+
+/*
+ * In the Performant Transport Method, completions are written by the
+ * controller into a reply queue in host memory rather than read from the
+ * Outbound Post Queue register.  Each 64-bit entry carries the same tag value
+ * as an Outbound Post Queue read (CISS_OPQ_READ_TAG() and
+ * CISS_OPQ_READ_ERROR() may be used on the low 32 bits), with the low bit
+ * holding a cycle indicator: it flips each time the controller wraps around
+ * the queue, which tells us which entries are new.
+ */
+#define	CISS_PERF_REPLY_CYCLE(x)		((x) & (1UL << 0))
+
+/*
+ * Also in the Performant Transport Method, the low four bits of the command
+ * address written to the Inbound Post Queue select a "block fetch" table entry
+ * telling the controller how much of the command block it needs to read.  Bit
+ * 0 must be set; bits 1-3 select the table entry.  The entries are programmed
+ * by the driver into the Performant Transport configuration (CfgPerf_t).
+ * These indices match those used by other CISS implementations.
+ */
+#define	CISS_PERF_FETCH_MAX			0
+#define	CISS_PERF_FETCH_1			1
+#define	CISS_PERF_FETCH_2			2
+#define	CISS_PERF_FETCH_4			3
+#define	CISS_PERF_FETCH_8			4
+#define	CISS_PERF_FETCH_16			5
+#define	CISS_PERF_FETCH_32			6
+#define	CISS_PERF_FETCH_NONE			7
+#define	CISS_PERF_FETCH_COUNT			8
+#define	CISS_PERF_POST_BITS(idx)		(((idx) << 1) | 0x1)
 
 /*
  * Physical devices that are reported may be marked as 'masked'. A masked device
@@ -335,6 +379,23 @@ typedef struct CfgTable {
 	uint32_t MaxPerfModeCmdsOutMax;
 	uint32_t MaxBlockFetchCount;
 } CfgTable_t;
+
+/*
+ * Performant Transport Method configuration.  This structure is located at
+ * "TransportMethodOffset" bytes from the start of the Configuration Table.
+ * Block fetch counts are expressed in 16-byte units.
+ */
+typedef struct CfgPerf {
+	uint32_t FetchCount[CISS_PERF_FETCH_COUNT];
+	uint32_t ReplyQueueSize;
+	uint32_t ReplyQueueCount;
+	uint32_t ReplyQueueBankLo;
+	uint32_t ReplyQueueBankHi;
+	struct {
+		uint32_t AddrLo;
+		uint32_t AddrHi;
+	} ReplyQueue[4];
+} CfgPerf_t;
 
 #pragma pack()
 
