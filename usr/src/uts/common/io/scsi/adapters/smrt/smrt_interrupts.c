@@ -129,6 +129,13 @@ smrt_isr_hw(caddr_t arg1, caddr_t arg2)
 	return (DDI_INTR_CLAIMED);
 }
 
+/*
+ * Set to zero to use MSI rather than MSI-X interrupts with the Performant
+ * Transport Method.  This is intended as a workaround should MSI-X prove
+ * unreliable on a particular controller or firmware version.
+ */
+int smrt_perf_msix = 1;
+
 static boolean_t
 smrt_try_msix(smrt_t *smrt)
 {
@@ -136,11 +143,11 @@ smrt_try_msix(smrt_t *smrt)
 
 	/*
 	 * MSI-X interrupts are expected to work with the Performant Transport
-	 * Method on all controllers.  The concerns below relate to the Simple
-	 * Transport Method.
+	 * Method on all controllers, including Generation 9.  The concerns
+	 * below relate to the Simple Transport Method.
 	 */
 	if (smrt->smrt_ctlr_mode == SMRT_CTLR_MODE_PERFORMANT) {
-		return (B_TRUE);
+		return (smrt_perf_msix != 0);
 	}
 
 	/*
