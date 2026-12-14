@@ -69,20 +69,35 @@ smrt_isr_hw(caddr_t arg1, caddr_t arg2)
 	case SMRT_CTLR_MODE_PERFORMANT:
 		if (smrt->smrt_interrupt_type == DDI_INTR_TYPE_FIXED) {
 			/*
-			 * With fixed interrupts, the interrupt must be
-			 * acknowledged through the Outbound Doorbell Clear
-			 * Register.  The subsequent read of the status
-			 * register flushes the write.  We do this before
-			 * looking at the reply queue so that a completion
-			 * posted after we look will raise a new interrupt.
-			 * As fixed interrupts may be shared, we only claim
-			 * the interrupt if there is work in the reply queue.
+			 * With fixed interrupts, we follow the sequence the
+			 * CISS specification gives for the Performant
+			 * Transport Method: read the Outbound Doorbell Status
+			 * Register to see if the controller raised the
+			 * interrupt (this read also flushes any posted writes
+			 * to the reply queue), write to the Outbound Doorbell
+			 * Clear Register to acknowledge it, then read the
+			 * status register again to make sure the clear has
+			 * reached the controller before we look at the reply
+			 * queue.  A completion posted after that will raise
+			 * a new interrupt.
+			 *
+			 * As fixed interrupts may be shared, we claim the
+			 * interrupt only if the doorbell was set or the reply
+			 * queue has work in it.  The doorbell may be set while
+			 * the queue is empty when a poll has already consumed
+			 * the completions.
 			 */
-			smrt_put32(smrt, CISS_I2O_OUTBOUND_DOORBELL_CLEAR,
-			    CISS_ODC_BIT_PERF_CLEAR);
-			(void) smrt_get32(smrt,
+			uint32_t odb = smrt_get32(smrt,
 			    CISS_I2O_OUTBOUND_DOORBELL_STATUS);
-			ours = smrt_reply_pending_perf(smrt);
+			if (odb & CISS_ODC_BIT_PERF_CLEAR) {
+				smrt_put32(smrt,
+				    CISS_I2O_OUTBOUND_DOORBELL_CLEAR,
+				    CISS_ODC_BIT_PERF_CLEAR);
+				(void) smrt_get32(smrt,
+				    CISS_I2O_OUTBOUND_DOORBELL_STATUS);
+			}
+			ours = (odb & CISS_ODC_BIT_PERF_CLEAR) != 0 ||
+			    smrt_reply_pending_perf(smrt);
 		} else {
 			/*
 			 * MSI and MSI-X interrupts are not shared and need
