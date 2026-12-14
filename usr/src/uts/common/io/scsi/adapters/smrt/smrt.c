@@ -531,6 +531,8 @@ smrt_cleanup(smrt_t *smrt)
 
 	smrt_ctlr_teardown(smrt);
 
+	smrt_perf_fini(smrt);
+
 	smrt_device_teardown(smrt);
 
 	if (smrt->smrt_init_level & SMRT_INITLEVEL_BASIC) {

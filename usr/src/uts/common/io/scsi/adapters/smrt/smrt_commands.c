@@ -43,7 +43,6 @@ static ddi_device_acc_attr_t smrt_command_dev_attr = {
 };
 
 
-static void smrt_contig_free(smrt_dma_t *);
 
 
 static int
@@ -66,7 +65,7 @@ smrt_check_command_type(smrt_command_type_t type)
 	/* LINTED: E_FUNC_NO_RET_VAL */
 }
 
-static int
+int
 smrt_contig_alloc(smrt_t *smrt, smrt_dma_t *smdma, size_t sz, int kmflags,
     void **vap, uint32_t *pap)
 {
@@ -123,7 +122,7 @@ fail:
 	return (DDI_FAILURE);
 }
 
-static void
+void
 smrt_contig_free(smrt_dma_t *smdma)
 {
 	if (smdma->smdma_level & SMRT_DMALEVEL_HANDLE_BOUND) {
