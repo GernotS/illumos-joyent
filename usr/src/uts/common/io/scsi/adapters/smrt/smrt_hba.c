@@ -1379,6 +1379,21 @@ smrt_setcap(struct scsi_address *sa, char *cap, int value, int whom)
 	}
 
 	switch (index) {
+	case SCSI_CAP_ARQ:
+	case SCSI_CAP_UNTAGGED_QING:
+	case SCSI_CAP_TAGGED_QING:
+		/*
+		 * These capabilities are always enabled: every command is
+		 * submitted to the controller as a simple queue tagged
+		 * command and the controller always returns sense data.  A
+		 * request to enable them succeeds, as there is nothing to
+		 * change.  This is important: sd(4D) asks to enable tagged
+		 * queueing and, if that fails, limits each target to three
+		 * outstanding commands, which is very slow for a logical
+		 * volume built from many disks.  We cannot disable them.
+		 */
+		return (value == 1 ? 1 : 0);
+
 	case SCSI_CAP_CDB_LEN:
 	case SCSI_CAP_DMA_MAX:
 	case SCSI_CAP_SECTOR_SIZE:
@@ -1386,9 +1401,6 @@ smrt_setcap(struct scsi_address *sa, char *cap, int value, int whom)
 	case SCSI_CAP_DISCONNECT:
 	case SCSI_CAP_SYNCHRONOUS:
 	case SCSI_CAP_WIDE_XFER:
-	case SCSI_CAP_ARQ:
-	case SCSI_CAP_UNTAGGED_QING:
-	case SCSI_CAP_TAGGED_QING:
 	case SCSI_CAP_RESET_NOTIFICATION:
 	case SCSI_CAP_INTERCONNECT_TYPE:
 		/*
