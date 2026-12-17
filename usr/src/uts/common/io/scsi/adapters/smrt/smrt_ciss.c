@@ -177,6 +177,15 @@ uint_t smrt_abort_escalate_time = 60;
 int smrt_force_simple = 0;
 
 /*
+ * For testing the controller reset path: setting this to the instance number
+ * of a controller (e.g., with mdb -kw) makes the next run of the periodic
+ * routine request a soft reset of that controller, exactly as if a command had
+ * failed to complete after being aborted.  The variable is reset to -1 once
+ * the request has been made.
+ */
+volatile int smrt_debug_reset_instance = -1;
+
+/*
  * Converts a LUN Address to a BMIC Identifier.  The BMIC Identifier is used
  * when performing various physical commands and generally should stay the same
  * for a given device across inserts and removals; however, not across
@@ -468,18 +477,29 @@ smrt_periodic(void *arg)
 	 * controller is not making progress on it.  Kick off a soft reset from
 	 * the reset task queue; we cannot block in the periodic routine.
 	 */
-	if (need_reset &&
+	boolean_t debug_reset = B_FALSE;
+	if (smrt_debug_reset_instance == smrt->smrt_instance) {
+		smrt_debug_reset_instance = -1;
+		debug_reset = B_TRUE;
+	}
+
+	if ((need_reset || debug_reset) &&
 	    !(smrt->smrt_status & (SMRT_CTLR_RESET_REQUESTED |
 	    SMRT_CTLR_STATUS_RESETTING | SMRT_CTLR_STATUS_DETACHING)) &&
 	    smrt->smrt_reset_taskq != NULL) {
 		if (ddi_taskq_dispatch(smrt->smrt_reset_taskq, smrt_reset_task,
 		    smrt, DDI_NOSLEEP) == DDI_SUCCESS) {
 			smrt->smrt_status |= SMRT_CTLR_RESET_REQUESTED;
-			smrt->smrt_stats.smrts_abort_timeouts++;
-			dev_err(smrt->smrt_dip, CE_WARN, "command(s) did not "
-			    "complete within %u seconds of being aborted; "
-			    "requesting controller reset",
-			    smrt_abort_escalate_time);
+			if (need_reset) {
+				smrt->smrt_stats.smrts_abort_timeouts++;
+				dev_err(smrt->smrt_dip, CE_WARN, "command(s) "
+				    "did not complete within %u seconds of "
+				    "being aborted; requesting controller "
+				    "reset", smrt_abort_escalate_time);
+			} else {
+				dev_err(smrt->smrt_dip, CE_WARN, "controller "
+				    "reset requested for testing");
+			}
 		}
 	}
 
