@@ -57,11 +57,7 @@
  *					that the periodic must kick off the
  *					discovery process.
  *
- *	SMRT_CTLR_DISCOVERY_REQUIRED	This flag indicates that at some point a
- *					controller reset occurred and we need to
- *					have a successful discovery to finish
- *					the act of resetting and allowing I/O to
- *					continue.
+ *	SMRT_CTLR_DISCOVERY_REQUIRED	This flag is no longer set; see below.
  *
  * In general, a request to discover kicks off the taskq to discover entries, if
  * it hasn't already been requested or started.  This also allows us to coalesce
@@ -83,13 +79,11 @@
  * discovery due to a transient error, then we will flag PERIODIC so that the
  * periodic tick will try and run things again.
  *
- * Now, we need to talk about SMRT_CTLR_DISCOVERY_REQUIRED.  This flag is set
- * after a reset occurs.  The reset thread will be blocked on this.
- * Importantly, none of the code in the discovery path can ask for a controller
- * reset at this time.  If at the end of a discovery, this flag is set, then we
- * will signal the reset thread that it should check on its status by
- * broadcasting on the smrt_cv_finishq.  At that point, the reset thread will
- * continue.
+ * After a controller reset, the reset thread marks the controller as running
+ * again and then requests a discovery.  It does not wait for the discovery to
+ * complete: discovery acquires the controller mutex, which the reset thread
+ * holds, and its commands can only complete once the controller is running.
+ * If the discovery fails, the periodic routine will run it again.
  *
  * Panic Context
  * -------------
@@ -1781,9 +1775,20 @@ skip_check:
 	}
 
 	/*
-	 * Quiesce our discovery thread.  Note, because
-	 * SMRT_CTLR_STATUS_RESTARTING is set, nothing can cause it to be
-	 * enabled again.
+	 * Return the commands that were inflight during the reset to their
+	 * submitters, failed with a reset status, and wake any thread polling
+	 * for one of them.  A discovery that was running when the reset began
+	 * may be waiting for one of these commands, so we must do this before
+	 * we wait for the discovery task queue below.  Target drivers that
+	 * resubmit from their completion routine are told the transport is
+	 * busy until the reset has finished.
+	 */
+	smrt_process_finishq(smrt);
+	cv_broadcast(&smrt->smrt_cv_finishq);
+
+	/*
+	 * Quiesce our discovery thread.  Because SMRT_CTLR_STATUS_RESETTING is
+	 * still set, the periodic routine will not start it again.
 	 */
 	if (!ddi_in_panic()) {
 		mutex_exit(&smrt->smrt_mutex);
@@ -1792,35 +1797,31 @@ skip_check:
 	}
 
 	/*
-	 * Re-enable interrupts.  Now, we must kick off a discovery to make sure
-	 * that the system is in a sane state and that we can perform I/O.
+	 * Re-enable interrupts and mark the controller as running again.
+	 * This must happen before discovery: discovery submits commands to
+	 * the controller and, outside of panic context, waits for their
+	 * completion through the interrupt handler, neither of which works
+	 * while the controller is not marked as running.
 	 */
 	smrt_intr_set(smrt, B_TRUE);
 	smrt->smrt_status &= ~SMRT_CTLR_STATUS_RESETTING;
-	smrt->smrt_status |= SMRT_CTLR_DISCOVERY_REQUIRED;
+	smrt->smrt_status |= SMRT_CTLR_STATUS_RUNNING;
+	smrt->smrt_last_reset_finish = gethrtime();
 
 	/*
-	 * Attempt a discovery to make sure that the drivers sees a realistic
-	 * view of the world.  If we're not in panic context, spin for the
-	 * asynchronous process to complete, otherwise we're in panic context
-	 * and this is going to happen regardless if we want it to or not.
-	 * Before we kick off the request to run discovery, we reset the
-	 * discovery request flags as we know that nothing else can consider
-	 * running discovery and we don't want to delay until the next smrt
-	 * periodic tick if we can avoid it.  In panic context, if this failed,
-	 * then we won't make it back.
+	 * Kick off a discovery to make sure that the system has a realistic
+	 * view of the devices behind the controller.  Before we request it, we
+	 * reset the discovery request flags as we know that nothing else can
+	 * be running discovery and we don't want to delay until the next
+	 * periodic tick if we can avoid it.  In panic context the discovery
+	 * runs synchronously here; if it fails, we won't make it back.
+	 * Otherwise it runs from the discovery task queue: it must not be run
+	 * directly here, as we hold the controller mutex, which it acquires.
+	 * If it fails, the periodic routine will retry it.
 	 */
 	VERIFY0(smrt->smrt_status & SMRT_CTLR_DISCOVERY_RUNNING);
 	smrt->smrt_status &= ~(SMRT_CTLR_DISCOVERY_MASK);
-	smrt_discover(smrt);
-	if (!ddi_in_panic()) {
-		while (smrt->smrt_status & SMRT_CTLR_DISCOVERY_REQUIRED) {
-			cv_wait(&smrt->smrt_cv_finishq, &smrt->smrt_mutex);
-		}
-	}
-
-	smrt->smrt_status |= SMRT_CTLR_STATUS_RUNNING;
-	smrt->smrt_last_reset_finish = gethrtime();
+	smrt_discover_request(smrt);
 
 	/*
 	 * Wake anybody that was waiting for the reset to complete.
