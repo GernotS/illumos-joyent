@@ -1210,6 +1210,7 @@ static int sd_failfast_flushq_callback(struct buf *bp);
  */
 static int sd_setup_next_xfer(struct sd_lun *un, struct buf *bp,
 		struct scsi_pkt *pkt, struct sd_xbuf *xp);
+static void sd_requeue_next_xfer(struct sd_lun *un, struct buf *bp);
 
 
 /* Function prototypes for cmlb */
@@ -14693,10 +14694,23 @@ sd_return_command(struct sd_lun *un, struct buf *bp)
 		if (sd_setup_next_xfer(un, bp, pktp, xp) != 0) {
 			/*
 			 * Successfully set up next portion of cmd
-			 * transfer, try sending it
+			 * transfer, try sending it.  If other commands
+			 * have already filled the target up to the
+			 * throttle limit, wait for one of them to complete.
+			 * We must not leave that to sd_retry_command(),
+			 * which would delay this healthy command, and
+			 * every command on the waitq, by un_busy_timeout.
 			 */
-			sd_retry_command(un, bp, SD_RETRIES_NOCHECK,
-			    NULL, NULL, 0, (clock_t)0, NULL);
+			if (un->un_ncmds_in_transport > 0 &&
+			    un->un_ncmds_in_transport >= un->un_throttle &&
+			    un->un_state != SD_STATE_SUSPENDED &&
+			    un->un_state != SD_STATE_DUMPING &&
+			    !ddi_in_panic()) {
+				sd_requeue_next_xfer(un, bp);
+			} else {
+				sd_retry_command(un, bp, SD_RETRIES_NOCHECK,
+				    NULL, NULL, 0, (clock_t)0, NULL);
+			}
 			sd_start_cmds(un, NULL);
 			return;	/* Note:x86: need a return here? */
 		}
@@ -29533,6 +29547,64 @@ sd_setup_next_xfer(struct sd_lun *un, struct buf *bp,
 	    "Error setting up next portion of DMA transfer\n");
 
 	return (0);
+}
+
+/*
+ * Function: sd_requeue_next_xfer
+ *
+ * Description: Put a command whose next portion has been prepared by
+ *		sd_setup_next_xfer() at the head of the waitq, because the
+ *		target is at its throttle limit.
+ *
+ *		This is not a retry: the previous portion was successful.  No
+ *		timeout is needed either.  There is at least one command in
+ *		transport, and sd_start_cmds() takes this command off the
+ *		waitq when that one completes.
+ *
+ *     Context: May be called under interrupt context
+ */
+static void
+sd_requeue_next_xfer(struct sd_lun *un, struct buf *bp)
+{
+	ASSERT(mutex_owned(SD_MUTEX(un)));
+	ASSERT(un->un_ncmds_in_transport > 0);
+
+	/*
+	 * If an earlier portion had to be retried, that retry has succeeded.
+	 * Commands on the waitq are not started while un_retry_bp is set, so
+	 * it must not refer to a command that is itself on the waitq.
+	 */
+	if (bp == un->un_retry_bp) {
+		un->un_retry_bp = NULL;
+		un->un_retry_statp = NULL;
+	}
+
+	/* The target is responding; see sd_retry_command(). */
+	un->un_failfast_state = SD_FAILFAST_INACTIVE;
+
+	/*
+	 * As in sd_set_retry_bp(), do not get ahead of un_failfast_bp if that
+	 * is at the head of the waitq.
+	 */
+	if (un->un_failfast_bp != NULL &&
+	    un->un_failfast_bp == un->un_waitq_headp) {
+		bp->av_forw = un->un_waitq_headp->av_forw;
+		un->un_waitq_headp->av_forw = bp;
+		if (un->un_waitq_headp == un->un_waitq_tailp) {
+			un->un_waitq_tailp = bp;
+		}
+	} else {
+		bp->av_forw = un->un_waitq_headp;
+		un->un_waitq_headp = bp;
+		if (un->un_waitq_tailp == NULL) {
+			un->un_waitq_tailp = bp;
+		}
+	}
+
+	SD_UPDATE_KSTATS(un, kstat_waitq_enter, bp);
+
+	SD_TRACE(SD_LOG_IO_CORE, un,
+	    "sd_requeue_next_xfer: un:0x%p bp:0x%p\n", un, bp);
 }
 
 /*
