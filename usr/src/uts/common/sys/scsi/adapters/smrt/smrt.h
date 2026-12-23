@@ -447,6 +447,19 @@ typedef struct smrt_volume {
 	 * List of SCSA targets currently attached to this Logical Volume:
 	 */
 	list_t smlv_targets;
+
+	/*
+	 * Set when the volume has been removed from the target map while
+	 * SCSI targets were still attached to it.  No I/O is sent to it in
+	 * this state, and it is freed when the last target goes away, unless
+	 * the same volume comes back first.
+	 */
+	boolean_t smlv_gone;
+
+	/*
+	 * Set while the volume is active in the target map.
+	 */
+	boolean_t smlv_mapped;
 } smrt_volume_t;
 
 typedef struct smrt_physical {
@@ -460,6 +473,20 @@ typedef struct smrt_physical {
 	boolean_t smpt_unsup_warn;
 	list_node_t smpt_link;
 	list_t smpt_targets;
+
+	/*
+	 * Set when the device has been removed from the target map while
+	 * SCSI targets were still attached to it.  No I/O is sent to it in
+	 * this state, and it is freed when the last target goes away, unless
+	 * the same device comes back first.
+	 */
+	boolean_t smpt_gone;
+
+	/*
+	 * Set while the device is active in the target map.
+	 */
+	boolean_t smpt_mapped;
+
 	smrt_t *smpt_ctlr;
 	smrt_identify_physical_drive_t *smpt_info;
 } smrt_physical_t;
@@ -720,9 +747,11 @@ uint32_t smrt_ctlr_get_maxsgelements(smrt_t *);
  * Device enumeration and lookup routines.
  */
 void smrt_discover_request(smrt_t *);
+boolean_t smrt_discover_seen(smrt_t *, uint64_t);
 
 int smrt_logvol_discover(smrt_t *, uint16_t, uint64_t);
 void smrt_logvol_teardown(smrt_t *);
+void smrt_logvol_release(smrt_t *, smrt_volume_t *);
 smrt_volume_t *smrt_logvol_lookup_by_id(smrt_t *, unsigned long);
 void smrt_logvol_tgtmap_activate(void *, char *, scsi_tgtmap_tgt_type_t,
     void **);
@@ -732,6 +761,7 @@ boolean_t smrt_logvol_tgtmap_deactivate(void *, char *, scsi_tgtmap_tgt_type_t,
 int smrt_phys_discover(smrt_t *, uint16_t, uint64_t);
 smrt_physical_t *smrt_phys_lookup_by_ua(smrt_t *, const char *);
 void smrt_phys_teardown(smrt_t *);
+void smrt_phys_release(smrt_t *, smrt_physical_t *);
 void smrt_phys_tgtmap_activate(void *, char *, scsi_tgtmap_tgt_type_t,
     void **);
 boolean_t smrt_phys_tgtmap_deactivate(void *, char *, scsi_tgtmap_tgt_type_t,

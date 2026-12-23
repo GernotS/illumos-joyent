@@ -114,7 +114,8 @@ smrt_logvol_tran_tgt_init(dev_info_t *hba_dip, dev_info_t *tgt_dip,
 	/*
 	 * Look for a logical volume for the SCSI unit address of this target.
 	 */
-	if ((smlv = smrt_logvol_lookup_by_id(smrt, targ)) == NULL) {
+	if ((smlv = smrt_logvol_lookup_by_id(smrt, targ)) == NULL ||
+	    smlv->smlv_gone) {
 		mutex_exit(&smrt->smrt_mutex);
 		kmem_free(smtg, sizeof (*smtg));
 		return (DDI_FAILURE);
@@ -155,6 +156,8 @@ smrt_logvol_tran_tgt_free(dev_info_t *hba_dip, dev_info_t *tgt_dip,
 
 	mutex_enter(&smrt->smrt_mutex);
 	list_remove(&smlv->smlv_targets, smtg);
+	if (smlv->smlv_gone)
+		smrt_logvol_release(smrt, smlv);
 	list_remove(&smrt->smrt_targets, smtg);
 
 	scsi_device_hba_private_set(sd, NULL);
@@ -226,7 +229,7 @@ smrt_phys_tran_tgt_init(dev_info_t *hba_dip, dev_info_t *tgt_dip,
 	 * (which will encode its WWN and LUN).
 	 */
 	smpt = smrt_phys_lookup_by_ua(smrt, ua);
-	if (smpt == NULL) {
+	if (smpt == NULL || smpt->smpt_gone) {
 		mutex_exit(&smrt->smrt_mutex);
 		kmem_free(smtg, sizeof (*smtg));
 		return (DDI_FAILURE);
@@ -268,6 +271,8 @@ smrt_phys_tran_tgt_free(dev_info_t *hba_dip, dev_info_t *tgt_dip,
 
 	mutex_enter(&smrt->smrt_mutex);
 	list_remove(&smpt->smpt_targets, smtg);
+	if (smpt->smpt_gone)
+		smrt_phys_release(smrt, smpt);
 	list_remove(&smrt->smrt_targets, smtg);
 
 	scsi_device_hba_private_set(sd, NULL);
@@ -686,6 +691,16 @@ smrt_tran_start(struct scsi_address *sa, struct scsi_pkt *pkt)
 		    "%s is gone, it did not come back after post-panic reset "
 		    "device discovery", scsi_device_unit_address(sd));
 
+		return (TRAN_FATAL_ERROR);
+	}
+
+	/*
+	 * If the device was removed, fail the command here.  Its address may
+	 * have been given to another device since.
+	 */
+	if (smtg->smtg_physical ? smtg->smtg_lun.smtg_phys->smpt_gone :
+	    smtg->smtg_lun.smtg_vol->smlv_gone) {
+		mutex_exit(&smrt->smrt_mutex);
 		return (TRAN_FATAL_ERROR);
 	}
 

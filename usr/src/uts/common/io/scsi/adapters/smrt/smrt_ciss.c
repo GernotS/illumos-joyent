@@ -2233,6 +2233,24 @@ smrt_discover_panic_check(smrt_t *smrt)
 	}
 }
 
+/*
+ * Determine whether a device that was last seen by discovery "gen" is, as far
+ * as we know, still there.  While a discovery is running it may not have got to
+ * the device yet, so the one before it counts as well.
+ */
+boolean_t
+smrt_discover_seen(smrt_t *smrt, uint64_t gen)
+{
+	uint64_t want = smrt->smrt_discover_gen;
+
+	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
+
+	if (smrt->smrt_status & SMRT_CTLR_DISCOVERY_RUNNING)
+		want--;
+
+	return (gen >= want);
+}
+
 static void
 smrt_discover(void *arg)
 {
