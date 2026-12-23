@@ -391,6 +391,11 @@ typedef struct smrt_volume {
 	 * the same volume comes back first.
 	 */
 	boolean_t smlv_gone;
+
+	/*
+	 * Set while the volume is active in the target map.
+	 */
+	boolean_t smlv_mapped;
 } smrt_volume_t;
 
 typedef struct smrt_physical {
@@ -412,6 +417,12 @@ typedef struct smrt_physical {
 	 * the same device comes back first.
 	 */
 	boolean_t smpt_gone;
+
+	/*
+	 * Set while the device is active in the target map.
+	 */
+	boolean_t smpt_mapped;
+
 	smrt_t *smpt_ctlr;
 	smrt_identify_physical_drive_t *smpt_info;
 } smrt_physical_t;
@@ -683,6 +694,7 @@ uint32_t smrt_ctlr_get_maxsgelements(smrt_t *);
  * Device enumeration and lookup routines.
  */
 void smrt_discover_request(smrt_t *);
+boolean_t smrt_discover_seen(smrt_t *, uint64_t);
 
 int smrt_logvol_discover(smrt_t *, uint16_t, uint64_t);
 void smrt_logvol_teardown(smrt_t *);

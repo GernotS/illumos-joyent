@@ -553,13 +553,13 @@ smrt_phys_discover(smrt_t *smrt, uint16_t timeout, uint64_t gen)
 
 		/*
 		 * Prune physical devices that do not match the current
-		 * generation and are not marked as visible devices.  Visible
+		 * generation and are not active in the target map.  Active
 		 * devices will be dealt with as part of the target map work.
 		 */
 		for (smpt = list_head(&smrt->smrt_physicals), next = NULL;
 		    smpt != NULL; smpt = next) {
 			next = list_next(&smrt->smrt_physicals, smpt);
-			if (smpt->smpt_visible || smpt->smpt_gen == gen)
+			if (smpt->smpt_mapped || smpt->smpt_gen == gen)
 				continue;
 			smrt_phys_release(smrt, smpt);
 		}
@@ -605,10 +605,16 @@ smrt_phys_tgtmap_activate(void *arg, char *addr, scsi_tgtmap_tgt_type_t type,
 	VERIFY3S(type, ==, SCSI_TGT_SCSI_DEVICE);
 	mutex_enter(&smrt->smrt_mutex);
 	smpt = smrt_phys_lookup_by_ua(smrt, addr);
-	VERIFY(smpt != NULL);
-	VERIFY(smpt->smpt_supported);
-	VERIFY(smpt->smpt_visible);
-	smpt->smpt_gone = B_FALSE;
+
+	/*
+	 * The device may have disappeared again before we got here.  The
+	 * framework will then fail to configure it.
+	 */
+	if (smpt != NULL) {
+		VERIFY(smpt->smpt_supported);
+		smpt->smpt_mapped = B_TRUE;
+		smpt->smpt_gone = B_FALSE;
+	}
 	*privpp = NULL;
 	mutex_exit(&smrt->smrt_mutex);
 }
@@ -627,15 +633,22 @@ smrt_phys_tgtmap_deactivate(void *arg, char *addr, scsi_tgtmap_tgt_type_t type,
 	smpt = smrt_phys_lookup_by_ua(smrt, addr);
 
 	/*
-	 * If the device disappeared or became invisible, then it may have
-	 * already been removed.
+	 * If the device disappeared, then it may have already been removed.
 	 */
-	if (smpt == NULL || !smpt->smpt_visible) {
+	if (smpt == NULL) {
 		mutex_exit(&smrt->smrt_mutex);
 		return (B_FALSE);
 	}
 
-	smrt_phys_release(smrt, smpt);
+	smpt->smpt_mapped = B_FALSE;
+
+	/*
+	 * The framework works through target map changes asynchronously, so
+	 * the device may have come back since.  If the latest discovery has
+	 * seen it, keep it: the framework is about to activate it again.
+	 */
+	if (!smrt_discover_seen(smrt, smpt->smpt_gen))
+		smrt_phys_release(smrt, smpt);
 	mutex_exit(&smrt->smrt_mutex);
 	return (B_FALSE);
 }

@@ -339,6 +339,21 @@ smrt_logvol_discover(smrt_t *smrt, uint16_t timeout, uint64_t gen)
 	}
 
 	if (r == 0) {
+		smrt_volume_t *smlv, *next;
+
+		/*
+		 * Prune volumes that do not match the current generation and
+		 * are not active in the target map.  Active volumes will be
+		 * dealt with as part of the target map work.
+		 */
+		for (smlv = list_head(&smrt->smrt_volumes), next = NULL;
+		    smlv != NULL; smlv = next) {
+			next = list_next(&smrt->smrt_volumes, smlv);
+			if (smlv->smlv_mapped || smlv->smlv_gen == gen)
+				continue;
+			smrt_logvol_release(smrt, smlv);
+		}
+
 		/*
 		 * Update the time of the last successful Logical Volume
 		 * discovery:
@@ -371,8 +386,15 @@ smrt_logvol_tgtmap_activate(void *arg, char *addr, scsi_tgtmap_tgt_type_t type,
 	VERIFY3S(volume, <, SMRT_MAX_LOGDRV);
 	mutex_enter(&smrt->smrt_mutex);
 	smlv = smrt_logvol_lookup_by_id(smrt, volume);
-	VERIFY(smlv != NULL);
-	smlv->smlv_gone = B_FALSE;
+
+	/*
+	 * The volume may have disappeared again before we got here.  The
+	 * framework will then fail to configure it.
+	 */
+	if (smlv != NULL) {
+		smlv->smlv_mapped = B_TRUE;
+		smlv->smlv_gone = B_FALSE;
+	}
 	mutex_exit(&smrt->smrt_mutex);
 	*privpp = NULL;
 }
@@ -395,9 +417,25 @@ smrt_logvol_tgtmap_deactivate(void *arg, char *addr,
 
 	mutex_enter(&smrt->smrt_mutex);
 	smlv = smrt_logvol_lookup_by_id(smrt, volume);
-	VERIFY(smlv != NULL);
 
-	smrt_logvol_release(smrt, smlv);
+	/*
+	 * If the volume disappeared before it was activated, then it has
+	 * already been removed.
+	 */
+	if (smlv == NULL) {
+		mutex_exit(&smrt->smrt_mutex);
+		return (B_FALSE);
+	}
+
+	smlv->smlv_mapped = B_FALSE;
+
+	/*
+	 * The framework works through target map changes asynchronously, so
+	 * the volume may have come back since.  If the latest discovery has
+	 * seen it, keep it: the framework is about to activate it again.
+	 */
+	if (!smrt_discover_seen(smrt, smlv->smlv_gen))
+		smrt_logvol_release(smrt, smlv);
 	mutex_exit(&smrt->smrt_mutex);
 
 	return (B_FALSE);
