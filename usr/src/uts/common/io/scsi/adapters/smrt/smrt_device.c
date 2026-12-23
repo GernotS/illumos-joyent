@@ -52,8 +52,18 @@ smrt_locate_cfgtbl(smrt_t *smrt, pci_regspec_t *regs, unsigned nregs,
 	cfg_offset = smrt_get32(smrt, CISS_I2O_CFGTBL_CFG_OFFSET);
 	mem_offset = smrt_get32(smrt, CISS_I2O_CFGTBL_MEM_OFFSET);
 
-	VERIFY3U(cfg_offset, !=, 0xffffffff);
-	VERIFY3U(mem_offset, !=, 0xffffffff);
+	/*
+	 * If the controller was not initialised by its option ROM, its BARs
+	 * may not decode, and every read returns all ones.  We cannot use the
+	 * controller in that state, but it is no reason to panic.
+	 */
+	if (cfg_offset == PCI_EINVAL32 || mem_offset == PCI_EINVAL32) {
+		dev_err(smrt->smrt_dip, CE_WARN, "controller registers are "
+		    "not accessible (config table offsets 0x%x, 0x%x); it may "
+		    "not have been initialised by system firmware",
+		    cfg_offset, mem_offset);
+		return (DDI_FAILURE);
+	}
 
 	/*
 	 * Locate the Configuration Table.  Three different values read
