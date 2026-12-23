@@ -377,6 +377,16 @@ smrt_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	}
 	smrt->smrt_init_level |= SMRT_INITLEVEL_TASKQ;
 
+	(void) snprintf(taskq_name, sizeof (taskq_name), "smrt_reset_%u",
+	    instance);
+	smrt->smrt_reset_taskq = ddi_taskq_create(smrt->smrt_dip, taskq_name,
+	    1, TASKQ_DEFAULTPRI, 0);
+	if (smrt->smrt_reset_taskq == NULL) {
+		dev_err(dip, CE_WARN, "failed to create reset task queue");
+		goto fail;
+	}
+	smrt->smrt_init_level |= SMRT_INITLEVEL_RESET_TASKQ;
+
 	if ((r = smrt_event_init(smrt)) != 0) {
 		dev_err(dip, CE_WARN, "could not initialize event subsystem "
 		    "(%d)", r);
@@ -484,6 +494,21 @@ smrt_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp,
 static void
 smrt_cleanup(smrt_t *smrt)
 {
+	if (smrt->smrt_init_level & SMRT_INITLEVEL_RESET_TASKQ) {
+		ddi_taskq_t *tq;
+
+		/*
+		 * Prevent the periodic from dispatching any further resets,
+		 * then wait for any in-progress reset to complete.
+		 */
+		mutex_enter(&smrt->smrt_mutex);
+		tq = smrt->smrt_reset_taskq;
+		smrt->smrt_reset_taskq = NULL;
+		mutex_exit(&smrt->smrt_mutex);
+		ddi_taskq_destroy(tq);
+		smrt->smrt_init_level &= ~SMRT_INITLEVEL_RESET_TASKQ;
+	}
+
 	if (smrt->smrt_init_level & SMRT_INITLEVEL_ASYNC_EVENT) {
 		smrt_event_fini(smrt);
 		smrt->smrt_init_level &= ~SMRT_INITLEVEL_ASYNC_EVENT;
@@ -505,6 +530,8 @@ smrt_cleanup(smrt_t *smrt)
 	smrt_ctrl_hba_teardown(smrt);
 
 	smrt_ctlr_teardown(smrt);
+
+	smrt_perf_fini(smrt);
 
 	smrt_device_teardown(smrt);
 

@@ -57,11 +57,7 @@
  *					that the periodic must kick off the
  *					discovery process.
  *
- *	SMRT_CTLR_DISCOVERY_REQUIRED	This flag indicates that at some point a
- *					controller reset occurred and we need to
- *					have a successful discovery to finish
- *					the act of resetting and allowing I/O to
- *					continue.
+ *	SMRT_CTLR_DISCOVERY_REQUIRED	This flag is no longer set; see below.
  *
  * In general, a request to discover kicks off the taskq to discover entries, if
  * it hasn't already been requested or started.  This also allows us to coalesce
@@ -83,13 +79,11 @@
  * discovery due to a transient error, then we will flag PERIODIC so that the
  * periodic tick will try and run things again.
  *
- * Now, we need to talk about SMRT_CTLR_DISCOVERY_REQUIRED.  This flag is set
- * after a reset occurs.  The reset thread will be blocked on this.
- * Importantly, none of the code in the discovery path can ask for a controller
- * reset at this time.  If at the end of a discovery, this flag is set, then we
- * will signal the reset thread that it should check on its status by
- * broadcasting on the smrt_cv_finishq.  At that point, the reset thread will
- * continue.
+ * After a controller reset, the reset thread marks the controller as running
+ * again and then requests a discovery.  It does not wait for the discovery to
+ * complete: discovery acquires the controller mutex, which the reset thread
+ * holds, and its commands can only complete once the controller is running.
+ * If the discovery fails, the periodic routine will run it again.
  *
  * Panic Context
  * -------------
@@ -144,6 +138,7 @@
 
 static int smrt_ctlr_versions(smrt_t *, uint16_t, smrt_versions_t *);
 static void smrt_discover(void *);
+static void smrt_reset_task(void *);
 
 /*
  * The maximum number of seconds to wait for the controller to come online.
@@ -157,6 +152,32 @@ unsigned smrt_ciss_init_time = 90;
  * periodic.
  */
 uint_t smrt_event_intervention_threshold = 1000;
+
+/*
+ * The number of seconds we will wait for a command to complete after we have
+ * sent an abort message for it.  Commands that remain outstanding beyond this
+ * point would otherwise never be returned to the target driver, hanging I/O
+ * indefinitely.  Once this time has elapsed we escalate to a controller soft
+ * reset, which fails back all outstanding commands so that the target driver
+ * may retry them.  A value of zero disables this escalation.
+ */
+uint_t smrt_abort_escalate_time = 60;
+
+/*
+ * Set to a non-zero value to prevent the use of the Performant Transport
+ * Method, even where the controller supports it.  The Simple Transport Method
+ * will be used instead.
+ */
+int smrt_force_simple = 0;
+
+/*
+ * For testing the controller reset path: setting this to the instance number
+ * of a controller (e.g., with mdb -kw) makes the next run of the periodic
+ * routine request a soft reset of that controller, exactly as if a command had
+ * failed to complete after being aborted.  The variable is reset to -1 once
+ * the request has been made.
+ */
+volatile int smrt_debug_reset_instance = -1;
 
 /*
  * Converts a LUN Address to a BMIC Identifier.  The BMIC Identifier is used
@@ -347,6 +368,8 @@ void
 smrt_periodic(void *arg)
 {
 	smrt_t *smrt = arg;
+	hrtime_t now = gethrtime();
+	boolean_t need_reset = B_FALSE;
 
 	mutex_enter(&smrt->smrt_mutex);
 
@@ -403,8 +426,18 @@ smrt_periodic(void *arg)
 		if (smcm->smcm_status & SMRT_CMD_STATUS_ABORT_SENT) {
 			/*
 			 * This command has been aborted; either it will
-			 * complete or the controller will be reset.
+			 * complete or the controller will be reset.  If the
+			 * controller has not honoured the abort in a
+			 * reasonable time, request a reset so that the
+			 * command (and any others stuck behind it) can be
+			 * returned to the target driver.
 			 */
+			if (smrt_abort_escalate_time != 0 &&
+			    smcm->smcm_abort_time != 0 &&
+			    now > smcm->smcm_abort_time +
+			    (hrtime_t)smrt_abort_escalate_time * NANOSEC) {
+				need_reset = B_TRUE;
+			}
 			continue;
 		}
 
@@ -422,7 +455,7 @@ smrt_periodic(void *arg)
 			continue;
 		}
 
-		if (gethrtime() > smcm->smcm_expiry) {
+		if (now > smcm->smcm_expiry) {
 			list_insert_tail(&smrt->smrt_abortq, smcm);
 			smcm->smcm_status |= SMRT_CMD_STATUS_TIMEOUT;
 		}
@@ -432,6 +465,37 @@ smrt_periodic(void *arg)
 	 * Process the abort queue.
 	 */
 	(void) smrt_process_abortq(smrt);
+
+	/*
+	 * If a command has failed to complete even after being aborted, the
+	 * controller is not making progress on it.  Kick off a soft reset from
+	 * the reset task queue; we cannot block in the periodic routine.
+	 */
+	boolean_t debug_reset = B_FALSE;
+	if (smrt_debug_reset_instance == smrt->smrt_instance) {
+		smrt_debug_reset_instance = -1;
+		debug_reset = B_TRUE;
+	}
+
+	if ((need_reset || debug_reset) &&
+	    !(smrt->smrt_status & (SMRT_CTLR_RESET_REQUESTED |
+	    SMRT_CTLR_STATUS_RESETTING | SMRT_CTLR_STATUS_DETACHING)) &&
+	    smrt->smrt_reset_taskq != NULL) {
+		if (ddi_taskq_dispatch(smrt->smrt_reset_taskq, smrt_reset_task,
+		    smrt, DDI_NOSLEEP) == DDI_SUCCESS) {
+			smrt->smrt_status |= SMRT_CTLR_RESET_REQUESTED;
+			if (need_reset) {
+				smrt->smrt_stats.smrts_abort_timeouts++;
+				dev_err(smrt->smrt_dip, CE_WARN, "command(s) "
+				    "did not complete within %u seconds of "
+				    "being aborted; requesting controller "
+				    "reset", smrt_abort_escalate_time);
+			} else {
+				dev_err(smrt->smrt_dip, CE_WARN, "controller "
+				    "reset requested for testing");
+			}
+		}
+	}
 
 	/*
 	 * Check if we have an outstanding event intervention request.  Note,
@@ -453,15 +517,20 @@ smrt_periodic(void *arg)
 	mutex_exit(&smrt->smrt_mutex);
 }
 
-int
-smrt_retrieve(smrt_t *smrt)
+/*
+ * Fetch a single completion from the controller using the active transport
+ * method.  Returns B_TRUE and the raw tag value (as written to the Outbound
+ * Post Queue or reply queue) if a completion was retrieved.
+ */
+static boolean_t
+smrt_fetch(smrt_t *smrt, uint32_t *raw)
 {
-	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
-
 	switch (smrt->smrt_ctlr_mode) {
 	case SMRT_CTLR_MODE_SIMPLE:
-		smrt_retrieve_simple(smrt);
-		return (DDI_SUCCESS);
+		return (smrt_fetch_simple(smrt, raw));
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		return (smrt_fetch_perf(smrt, raw));
 
 	case SMRT_CTLR_MODE_UNKNOWN:
 		break;
@@ -469,6 +538,134 @@ smrt_retrieve(smrt_t *smrt)
 
 	panic("unknown controller mode");
 	/* LINTED: E_FUNC_NO_RET_VAL */
+}
+
+static void
+smrt_post(smrt_t *smrt, smrt_command_t *smcm)
+{
+	switch (smrt->smrt_ctlr_mode) {
+	case SMRT_CTLR_MODE_SIMPLE:
+		smrt_submit_simple(smrt, smcm);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		smrt_submit_perf(smrt, smcm);
+		return;
+
+	case SMRT_CTLR_MODE_UNKNOWN:
+		break;
+	}
+
+	panic("unknown controller mode");
+}
+
+/*
+ * Collect all pending command completions from the controller, moving each
+ * completed command from the inflight tree to the completion queue.
+ */
+void
+smrt_retrieve(smrt_t *smrt)
+{
+	uint32_t raw;
+
+	VERIFY(MUTEX_HELD(&smrt->smrt_mutex));
+
+	while (smrt_fetch(smrt, &raw)) {
+		uint32_t tag = CISS_OPQ_READ_TAG(raw);
+		smrt_command_t *smcm;
+
+		if ((smcm = smrt_lookup_inflight(smrt, tag)) == NULL) {
+			dev_err(smrt->smrt_dip, CE_WARN, "spurious tag %x",
+			    tag);
+			continue;
+		}
+
+		avl_remove(&smrt->smrt_inflight, smcm);
+		smcm->smcm_status &= ~SMRT_CMD_STATUS_INFLIGHT;
+		if (CISS_OPQ_READ_ERROR(raw) != 0) {
+			smcm->smcm_status |= SMRT_CMD_STATUS_ERROR;
+		}
+		smcm->smcm_time_complete = gethrtime();
+
+		/*
+		 * Push this command onto the completion queue.
+		 */
+		list_insert_tail(&smrt->smrt_finishq, smcm);
+	}
+}
+
+/*
+ * Submit a command during controller initialisation, before the driver is
+ * RUNNING and before interrupts are enabled, and poll for its completion.  The
+ * command must be a PREINIT command, which uses a fixed tag and is not tracked
+ * in the inflight tree.
+ */
+int
+smrt_preinit_command(smrt_t *smrt, smrt_command_t *smcm)
+{
+	VERIFY(smrt->smrt_ctlr_mode != SMRT_CTLR_MODE_UNKNOWN);
+	VERIFY(!(smrt->smrt_status & SMRT_CTLR_STATUS_RUNNING));
+	VERIFY(smcm->smcm_type == SMRT_CMDTYPE_PREINIT);
+	VERIFY(smcm->smcm_status & SMRT_CMD_STATUS_POLLED);
+	VERIFY3U(smcm->smcm_tag, ==, SMRT_PRE_TAG_NUMBER);
+
+	/*
+	 * Submit this command to the controller.
+	 */
+	if (ddi_dma_sync(smcm->smcm_contig.smdma_dma_handle, 0, 0,
+	    DDI_DMA_SYNC_FORDEV) != DDI_SUCCESS) {
+		dev_err(smrt->smrt_dip, CE_WARN, "DMA sync failure");
+		return (EIO);
+	}
+	smcm->smcm_status |= SMRT_CMD_STATUS_INFLIGHT;
+	smrt_post(smrt, smcm);
+
+	/*
+	 * Poll the controller for completions until we see the command we just
+	 * sent, or the timeout expires.
+	 */
+	for (;;) {
+		uint32_t raw, tag;
+
+		if (smcm->smcm_expiry != 0) {
+			/*
+			 * This command has an expiry time.  Check to see
+			 * if it has already passed:
+			 */
+			if (smcm->smcm_expiry < gethrtime()) {
+				return (ETIMEDOUT);
+			}
+		}
+
+		if (!smrt_fetch(smrt, &raw)) {
+			if (ddi_in_panic()) {
+				drv_usecwait(10 * 1000);
+			} else {
+				delay(drv_usectohz(10 * 1000));
+			}
+			continue;
+		}
+
+		if ((tag = CISS_OPQ_READ_TAG(raw)) != SMRT_PRE_TAG_NUMBER) {
+			dev_err(smrt->smrt_dip, CE_WARN, "unexpected tag 0x%x"
+			    " completed during driver init", tag);
+			continue;
+		}
+
+		smcm->smcm_status &= ~SMRT_CMD_STATUS_INFLIGHT;
+		if (CISS_OPQ_READ_ERROR(raw) != 0) {
+			smcm->smcm_status |= SMRT_CMD_STATUS_ERROR;
+		}
+		smcm->smcm_time_complete = gethrtime();
+		smcm->smcm_status |= SMRT_CMD_STATUS_POLL_COMPLETE;
+
+		if (ddi_dma_sync(smcm->smcm_contig.smdma_dma_handle, 0, 0,
+		    DDI_DMA_SYNC_FORCPU) != DDI_SUCCESS) {
+			dev_err(smrt->smrt_dip, CE_WARN, "DMA sync failure");
+			return (EIO);
+		}
+		return (0);
+	}
 }
 
 /*
@@ -588,16 +785,8 @@ smrt_submit(smrt_t *smrt, smrt_command_t *smcm)
 
 	smcm->smcm_time_submit = gethrtime();
 
-	switch (smrt->smrt_ctlr_mode) {
-	case SMRT_CTLR_MODE_SIMPLE:
-		smrt_submit_simple(smrt, smcm);
-		return (0);
-
-	case SMRT_CTLR_MODE_UNKNOWN:
-		break;
-	}
-	panic("unknown controller mode");
-	/* LINTED: E_FUNC_NO_RET_VAL */
+	smrt_post(smrt, smcm);
+	return (0);
 }
 
 static void
@@ -818,7 +1007,7 @@ smrt_poll_for(smrt_t *smrt, smrt_command_t *smcm)
 			 * aggrevating the controller while we're trying to
 			 * dump.
 			 */
-			(void) smrt_retrieve(smrt);
+			smrt_retrieve(smrt);
 			smrt_process_finishq(smrt);
 			drv_usecwait(100);
 			continue;
@@ -863,6 +1052,15 @@ smrt_intr_set(smrt_t *smrt, boolean_t enabled)
 			imr &= ~CISS_IMR_BIT_SIMPLE_INTR_DISABLE;
 		} else {
 			imr |= CISS_IMR_BIT_SIMPLE_INTR_DISABLE;
+		}
+		smrt_put32(smrt, CISS_I2O_INTERRUPT_MASK, imr);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		if (enabled) {
+			imr &= ~CISS_IMR_BIT_PERF_INTR_DISABLE;
+		} else {
+			imr |= CISS_IMR_BIT_PERF_INTR_DISABLE;
 		}
 		smrt_put32(smrt, CISS_I2O_INTERRUPT_MASK, imr);
 		return;
@@ -919,7 +1117,8 @@ smrt_cfgtbl_flush(smrt_t *smrt)
 int
 smrt_cfgtbl_transport_has_support(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	/*
 	 * Read the current value of the "Supported Transport Methods" field in
@@ -945,7 +1144,8 @@ smrt_cfgtbl_transport_has_support(smrt_t *smrt, int xport)
 void
 smrt_cfgtbl_transport_set(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	ddi_put32(smrt->smrt_ct_handle, &smrt->smrt_ct->TransportRequest,
 	    xport);
@@ -954,7 +1154,8 @@ smrt_cfgtbl_transport_set(smrt_t *smrt, int xport)
 int
 smrt_cfgtbl_transport_confirm(smrt_t *smrt, int xport)
 {
-	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE);
+	VERIFY(xport == CISS_CFGTBL_XPORT_SIMPLE ||
+	    xport == CISS_CFGTBL_XPORT_PERFORMANT);
 
 	/*
 	 * Read the current value of the TransportActive field in the
@@ -1030,11 +1231,39 @@ smrt_ctlr_init(smrt_t *smrt)
 	}
 
 	/*
-	 * Initialise an appropriate Transport Method.  For now, this driver
-	 * only supports the "Simple" method.
+	 * Initialise an appropriate Transport Method.  We prefer the
+	 * "Performant" method where the controller supports it, falling back
+	 * to the "Simple" method otherwise.
+	 *
+	 * The first time through (during attach), we record the method we
+	 * selected.  When reinitialising after a controller reset, we insist
+	 * on the same method: the interrupt type and handler were chosen to
+	 * suit it.
 	 */
-	if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
-		return (e);
+	switch (smrt->smrt_ctlr_mode_pref) {
+	case SMRT_CTLR_MODE_UNKNOWN:
+		if (smrt_force_simple == 0 &&
+		    smrt_ctlr_init_perf(smrt) == DDI_SUCCESS) {
+			smrt->smrt_ctlr_mode_pref = SMRT_CTLR_MODE_PERFORMANT;
+			break;
+		}
+		if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		smrt->smrt_ctlr_mode_pref = SMRT_CTLR_MODE_SIMPLE;
+		break;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		if ((e = smrt_ctlr_init_perf(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		break;
+
+	case SMRT_CTLR_MODE_SIMPLE:
+		if ((e = smrt_ctlr_init_simple(smrt)) != DDI_SUCCESS) {
+			return (e);
+		}
+		break;
 	}
 
 	/*
@@ -1063,8 +1292,10 @@ smrt_ctlr_init(smrt_t *smrt)
 		return (DDI_FAILURE);
 	}
 
-	dev_err(smrt->smrt_dip, CE_NOTE, "!firmware rev %s",
-	    smrt->smrt_versions.smrtv_firmware_rev);
+	dev_err(smrt->smrt_dip, CE_NOTE, "!firmware rev %s, %s transport, "
+	    "%u max commands", smrt->smrt_versions.smrtv_firmware_rev,
+	    smrt->smrt_ctlr_mode == SMRT_CTLR_MODE_PERFORMANT ? "performant" :
+	    "simple", smrt->smrt_maxcmds);
 
 	return (DDI_SUCCESS);
 }
@@ -1077,6 +1308,10 @@ smrt_ctlr_teardown(smrt_t *smrt)
 	switch (smrt->smrt_ctlr_mode) {
 	case SMRT_CTLR_MODE_SIMPLE:
 		smrt_ctlr_teardown_simple(smrt);
+		return;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		smrt_ctlr_teardown_perf(smrt);
 		return;
 
 	case SMRT_CTLR_MODE_UNKNOWN:
@@ -1238,8 +1473,10 @@ smrt_ctlr_identify(smrt_t *smrt, uint16_t timeout,
 	 */
 	smcm->smcm_status |= SMRT_CMD_STATUS_POLLED;
 	smcm->smcm_expiry = gethrtime() + timeout * NANOSEC;
-	if ((r = smrt_preinit_command_simple(smrt, smcm)) != 0) {
-		VERIFY3S(r, ==, ETIMEDOUT);
+	if ((r = smrt_preinit_command(smrt, smcm)) != 0) {
+		if (r != ETIMEDOUT) {
+			goto out;
+		}
 		VERIFY0(smcm->smcm_status & SMRT_CMD_STATUS_POLL_COMPLETE);
 
 		/*
@@ -1248,9 +1485,12 @@ smrt_ctlr_identify(smrt_t *smrt, uint16_t timeout,
 		 * The command was created with the PREINIT type, so it
 		 * does not appear in the global command tracking list.
 		 * In order to avoid problems with DMA from the controller,
-		 * we have to leak the command allocation.
+		 * we have to leak the command allocation.  For the same
+		 * reason, the controller may yet write a completion to the
+		 * Performant reply queue, so it must not be freed either.
 		 */
 		smcm = NULL;
+		smrt->smrt_reply_leak = B_TRUE;
 		goto out;
 	}
 
@@ -1379,13 +1619,13 @@ skip_check:
 	if ((smcm = smrt_command_alloc(smrt, SMRT_CMDTYPE_INTERNAL,
 	    KM_NOSLEEP)) == NULL) {
 		mutex_enter(&smrt->smrt_mutex);
-		return (ENOMEM);
+		goto nomem;
 	}
 	if ((smcm_nop = smrt_command_alloc(smrt, SMRT_CMDTYPE_INTERNAL,
 	    KM_NOSLEEP)) == NULL) {
 		smrt_command_free(smcm);
 		mutex_enter(&smrt->smrt_mutex);
-		return (ENOMEM);
+		goto nomem;
 	}
 	mutex_enter(&smrt->smrt_mutex);
 
@@ -1483,7 +1723,7 @@ skip_check:
 	 */
 	VERIFY(smcm_nop->smcm_status & SMRT_CMD_STATUS_INFLIGHT);
 	for (unsigned i = 0; i < 600; i++) {
-		smrt_retrieve_simple(smrt);
+		smrt_retrieve(smrt);
 
 		if (!(smcm_nop->smcm_status & SMRT_CMD_STATUS_INFLIGHT)) {
 			/*
@@ -1535,9 +1775,20 @@ skip_check:
 	}
 
 	/*
-	 * Quiesce our discovery thread.  Note, because
-	 * SMRT_CTLR_STATUS_RESTARTING is set, nothing can cause it to be
-	 * enabled again.
+	 * Return the commands that were inflight during the reset to their
+	 * submitters, failed with a reset status, and wake any thread polling
+	 * for one of them.  A discovery that was running when the reset began
+	 * may be waiting for one of these commands, so we must do this before
+	 * we wait for the discovery task queue below.  Target drivers that
+	 * resubmit from their completion routine are told the transport is
+	 * busy until the reset has finished.
+	 */
+	smrt_process_finishq(smrt);
+	cv_broadcast(&smrt->smrt_cv_finishq);
+
+	/*
+	 * Quiesce our discovery thread.  Because SMRT_CTLR_STATUS_RESETTING is
+	 * still set, the periodic routine will not start it again.
 	 */
 	if (!ddi_in_panic()) {
 		mutex_exit(&smrt->smrt_mutex);
@@ -1546,35 +1797,31 @@ skip_check:
 	}
 
 	/*
-	 * Re-enable interrupts.  Now, we must kick off a discovery to make sure
-	 * that the system is in a sane state and that we can perform I/O.
+	 * Re-enable interrupts and mark the controller as running again.
+	 * This must happen before discovery: discovery submits commands to
+	 * the controller and, outside of panic context, waits for their
+	 * completion through the interrupt handler, neither of which works
+	 * while the controller is not marked as running.
 	 */
 	smrt_intr_set(smrt, B_TRUE);
 	smrt->smrt_status &= ~SMRT_CTLR_STATUS_RESETTING;
-	smrt->smrt_status |= SMRT_CTLR_DISCOVERY_REQUIRED;
+	smrt->smrt_status |= SMRT_CTLR_STATUS_RUNNING;
+	smrt->smrt_last_reset_finish = gethrtime();
 
 	/*
-	 * Attempt a discovery to make sure that the drivers sees a realistic
-	 * view of the world.  If we're not in panic context, spin for the
-	 * asynchronous process to complete, otherwise we're in panic context
-	 * and this is going to happen regardless if we want it to or not.
-	 * Before we kick off the request to run discovery, we reset the
-	 * discovery request flags as we know that nothing else can consider
-	 * running discovery and we don't want to delay until the next smrt
-	 * periodic tick if we can avoid it.  In panic context, if this failed,
-	 * then we won't make it back.
+	 * Kick off a discovery to make sure that the system has a realistic
+	 * view of the devices behind the controller.  Before we request it, we
+	 * reset the discovery request flags as we know that nothing else can
+	 * be running discovery and we don't want to delay until the next
+	 * periodic tick if we can avoid it.  In panic context the discovery
+	 * runs synchronously here; if it fails, we won't make it back.
+	 * Otherwise it runs from the discovery task queue: it must not be run
+	 * directly here, as we hold the controller mutex, which it acquires.
+	 * If it fails, the periodic routine will retry it.
 	 */
 	VERIFY0(smrt->smrt_status & SMRT_CTLR_DISCOVERY_RUNNING);
 	smrt->smrt_status &= ~(SMRT_CTLR_DISCOVERY_MASK);
-	smrt_discover(smrt);
-	if (!ddi_in_panic()) {
-		while (smrt->smrt_status & SMRT_CTLR_DISCOVERY_REQUIRED) {
-			cv_wait(&smrt->smrt_cv_finishq, &smrt->smrt_mutex);
-		}
-	}
-
-	smrt->smrt_status |= SMRT_CTLR_STATUS_RUNNING;
-	smrt->smrt_last_reset_finish = gethrtime();
+	smrt_discover_request(smrt);
 
 	/*
 	 * Wake anybody that was waiting for the reset to complete.
@@ -1591,6 +1838,41 @@ skip_check:
 	smrt_command_free(smcm_nop);
 	mutex_enter(&smrt->smrt_mutex);
 	return (0);
+
+nomem:
+	/*
+	 * We could not allocate the commands required to perform the reset.
+	 * The controller has not been touched, so clear the resetting state
+	 * and wake any waiters; otherwise they (and all future I/O) would wait
+	 * forever for a reset that will never happen.
+	 */
+	dev_err(smrt->smrt_dip, CE_WARN, "controller reset failed: could not "
+	    "allocate commands");
+	if (!ddi_in_panic()) {
+		smrt->smrt_status &= ~SMRT_CTLR_STATUS_RESETTING;
+		cv_broadcast(&smrt->smrt_cv_finishq);
+	}
+	return (ENOMEM);
+}
+
+/*
+ * Perform a controller reset requested by the periodic routine.
+ */
+static void
+smrt_reset_task(void *arg)
+{
+	smrt_t *smrt = arg;
+
+	mutex_enter(&smrt->smrt_mutex);
+	if ((smrt->smrt_status & SMRT_CTLR_STATUS_DETACHING) == 0 &&
+	    (smrt->smrt_status & SMRT_CTLR_STATUS_RUNNING) != 0) {
+		if (smrt_ctlr_reset(smrt) != 0) {
+			dev_err(smrt->smrt_dip, CE_WARN, "requested controller "
+			    "reset failed");
+		}
+	}
+	smrt->smrt_status &= ~SMRT_CTLR_RESET_REQUESTED;
+	mutex_exit(&smrt->smrt_mutex);
 }
 
 int

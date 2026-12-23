@@ -77,6 +77,7 @@ typedef enum smrt_init_level {
 	SMRT_INITLEVEL_MUTEX =			(0x1 << 8),
 	SMRT_INITLEVEL_TASKQ =			(0x1 << 9),
 	SMRT_INITLEVEL_ASYNC_EVENT =		(0x1 << 10),
+	SMRT_INITLEVEL_RESET_TASKQ =		(0x1 << 11),
 } smrt_init_level_t;
 
 /*
@@ -112,7 +113,8 @@ typedef enum smrt_wait_state {
 
 typedef enum smrt_ctlr_mode {
 	SMRT_CTLR_MODE_UNKNOWN = 0,
-	SMRT_CTLR_MODE_SIMPLE
+	SMRT_CTLR_MODE_SIMPLE,
+	SMRT_CTLR_MODE_PERFORMANT
 } smrt_ctlr_mode_t;
 
 /*
@@ -147,6 +149,13 @@ typedef enum smrt_ctlr_mode {
  * want to wait forever for it.  As such we set a timeout in seconds.
  */
 #define	SMRT_ASYNC_CANCEL_TIMEOUT		60
+
+/*
+ * When we explicitly abort a single command (either because it timed out or
+ * because the SCSI framework asked us to), we wait at most this many seconds
+ * for the abort message itself to complete.
+ */
+#define	SMRT_ABORT_TIMEOUT			30
 
 /*
  * HP PCI vendor ID and Generation 9 device ID. Used to identify generations of
@@ -192,6 +201,14 @@ typedef enum smrt_controller_status {
 	SMRT_CTLR_DISCOVERY_RUNNING =		(0x1 << 5),
 	SMRT_CTLR_DISCOVERY_PERIODIC =		(0x1 << 6),
 	SMRT_CTLR_DISCOVERY_REQUIRED =		(0x1 << 7),
+
+	/*
+	 * A controller reset has been requested by the periodic routine
+	 * because a command did not complete even after an abort message was
+	 * sent for it.  The reset is performed asynchronously from the reset
+	 * task queue.
+	 */
+	SMRT_CTLR_RESET_REQUESTED =		(0x1 << 8),
 } smrt_controller_status_t;
 
 #define	SMRT_CTLR_DISCOVERY_MASK	(SMRT_CTLR_DISCOVERY_REQUESTED | \
@@ -210,6 +227,8 @@ typedef struct smrt_stats {
 	uint64_t smrts_events_errors;
 	uint64_t smrts_events_intervened;
 	uint64_t smrts_discovery_tq_errors;
+	uint64_t smrts_tran_busy;
+	uint64_t smrts_abort_timeouts;
 } smrt_stats_t;
 
 typedef struct smrt_versions {
@@ -224,6 +243,24 @@ typedef struct smrt_versions {
 	char smrtv_recovery_rev[5];
 	char smrtv_bootblock_rev[5];
 } smrt_versions_t;
+
+/*
+ * DMA Resource Tracking Structure
+ */
+typedef enum smrt_dma_level {
+	SMRT_DMALEVEL_HANDLE_ALLOC =		(0x1 << 0),
+	SMRT_DMALEVEL_MEMORY_ALLOC =		(0x1 << 1),
+	SMRT_DMALEVEL_HANDLE_BOUND =		(0x1 << 2),
+} smrt_dma_level_t;
+
+typedef struct smrt_dma {
+	smrt_dma_level_t smdma_level;
+	size_t smdma_real_size;
+	ddi_dma_handle_t smdma_dma_handle;
+	ddi_acc_handle_t smdma_acc_handle;
+	ddi_dma_cookie_t smdma_dma_cookies[1];
+	uint_t smdma_dma_ncookies;
+} smrt_dma_t;
 
 typedef struct smrt smrt_t;
 typedef struct smrt_command smrt_command_t;
@@ -260,9 +297,30 @@ struct smrt {
 	scsi_hba_tgtmap_t *smrt_phys_tgtmap;
 
 	/*
-	 * The transport mode of the controller.
+	 * The transport mode of the controller.  The mode selected when the
+	 * driver attached is recorded in "smrt_ctlr_mode_pref" so that the
+	 * same mode is restored after a controller reset; the interrupt type
+	 * we allocated depends on it.
 	 */
 	smrt_ctlr_mode_t smrt_ctlr_mode;
+	smrt_ctlr_mode_t smrt_ctlr_mode_pref;
+
+	/*
+	 * Performant Transport Method state.  The configuration mapping and
+	 * the reply queue are allocated once, when the mode is first enabled,
+	 * and retained across controller resets (which may occur in panic
+	 * context, where we cannot allocate).
+	 */
+	CfgPerf_t *smrt_perf;
+	ddi_acc_handle_t smrt_perf_handle;
+	boolean_t smrt_perf_mapped;
+	smrt_dma_t smrt_reply_dma;
+	uint64_t *smrt_reply_va;
+	uint32_t smrt_reply_pa;
+	uint32_t smrt_reply_cnt;
+	uint32_t smrt_reply_idx;
+	uint32_t smrt_reply_cycle;
+	boolean_t smrt_reply_leak;
 
 	/*
 	 * The current initialisation level of the driver.  Bits in this field
@@ -322,6 +380,12 @@ struct smrt {
 	hrtime_t smrt_last_phys_discovery;
 	hrtime_t smrt_last_log_discovery;
 	uint64_t smrt_discover_gen;
+
+	/*
+	 * Task queue used to perform controller resets requested by the
+	 * periodic routine (e.g., when an abort message is not honoured).
+	 */
+	ddi_taskq_t *smrt_reset_taskq;
 
 	/*
 	 * Controller interrupt handler registration.
@@ -433,23 +497,6 @@ typedef struct smrt_target {
 	list_node_t smtg_link_ctlr;
 } smrt_target_t;
 
-/*
- * DMA Resource Tracking Structure
- */
-typedef enum smrt_dma_level {
-	SMRT_DMALEVEL_HANDLE_ALLOC =		(0x1 << 0),
-	SMRT_DMALEVEL_MEMORY_ALLOC =		(0x1 << 1),
-	SMRT_DMALEVEL_HANDLE_BOUND =		(0x1 << 2),
-} smrt_dma_level_t;
-
-typedef struct smrt_dma {
-	smrt_dma_level_t smdma_level;
-	size_t smdma_real_size;
-	ddi_dma_handle_t smdma_dma_handle;
-	ddi_acc_handle_t smdma_acc_handle;
-	ddi_dma_cookie_t smdma_dma_cookies[1];
-	uint_t smdma_dma_ncookies;
-} smrt_dma_t;
 
 
 typedef enum smrt_command_status {
@@ -629,10 +676,13 @@ void smrt_periodic(void *);
 void smrt_lockup_check(smrt_t *);
 int smrt_submit(smrt_t *, smrt_command_t *);
 void smrt_submit_simple(smrt_t *, smrt_command_t *);
-int smrt_retrieve(smrt_t *);
-void smrt_retrieve_simple(smrt_t *);
+void smrt_submit_perf(smrt_t *, smrt_command_t *);
+void smrt_retrieve(smrt_t *);
+boolean_t smrt_fetch_simple(smrt_t *, uint32_t *);
+boolean_t smrt_fetch_perf(smrt_t *, uint32_t *);
+boolean_t smrt_reply_pending_perf(smrt_t *);
 int smrt_poll_for(smrt_t *, smrt_command_t *);
-int smrt_preinit_command_simple(smrt_t *, smrt_command_t *);
+int smrt_preinit_command(smrt_t *, smrt_command_t *);
 
 /*
  * Interrupt service routines.
@@ -640,7 +690,7 @@ int smrt_preinit_command_simple(smrt_t *, smrt_command_t *);
 int smrt_interrupts_setup(smrt_t *);
 int smrt_interrupts_enable(smrt_t *);
 void smrt_interrupts_teardown(smrt_t *);
-uint32_t smrt_isr_hw_simple(caddr_t, caddr_t);
+uint_t smrt_isr_hw(caddr_t, caddr_t);
 
 /*
  * Interrupt enable/disable routines.
@@ -656,6 +706,9 @@ int smrt_ctlr_reset(smrt_t *);
 int smrt_ctlr_wait_for_state(smrt_t *, smrt_wait_state_t);
 int smrt_ctlr_init_simple(smrt_t *);
 void smrt_ctlr_teardown_simple(smrt_t *);
+int smrt_ctlr_init_perf(smrt_t *);
+void smrt_ctlr_teardown_perf(smrt_t *);
+void smrt_perf_fini(smrt_t *);
 int smrt_cfgtbl_flush(smrt_t *);
 int smrt_cfgtbl_transport_has_support(smrt_t *, int);
 void smrt_cfgtbl_transport_set(smrt_t *, int);
@@ -711,6 +764,10 @@ int smrt_command_attach_internal(smrt_t *, smrt_command_t *, size_t,
 void smrt_command_free(smrt_command_t *);
 smrt_command_t *smrt_lookup_inflight(smrt_t *, uint32_t);
 void smrt_command_reuse(smrt_command_t *);
+void smrt_command_reinit_scsa(smrt_command_t *);
+int smrt_contig_alloc(smrt_t *, smrt_dma_t *, size_t, int, void **,
+    uint32_t *);
+void smrt_contig_free(smrt_dma_t *);
 
 /*
  * Device message construction routines.

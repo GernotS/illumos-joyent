@@ -30,10 +30,140 @@ smrt_interrupt_type_name(int type)
 	}
 }
 
+/*
+ * Hardware interrupt service routine.  This handles both the Simple and
+ * Performant Transport Methods.
+ */
+uint_t
+smrt_isr_hw(caddr_t arg1, caddr_t arg2)
+{
+	_NOTE(ARGUNUSED(arg2))
+
+	/* LINTED: E_BAD_PTR_CAST_ALIGN */
+	smrt_t *smrt = (smrt_t *)arg1;
+	hrtime_t now = gethrtime();
+	boolean_t ours;
+
+	mutex_enter(&smrt->smrt_mutex);
+	if (!(smrt->smrt_status & SMRT_CTLR_STATUS_RUNNING)) {
+		smrt->smrt_stats.smrts_unclaimed_interrupts++;
+		smrt->smrt_last_interrupt_unclaimed = now;
+
+		/*
+		 * We should not be receiving interrupts from the controller
+		 * while the driver is not running.
+		 */
+		mutex_exit(&smrt->smrt_mutex);
+		return (DDI_INTR_UNCLAIMED);
+	}
+
+	/*
+	 * Check to see if this interrupt came from the device:
+	 */
+	switch (smrt->smrt_ctlr_mode) {
+	case SMRT_CTLR_MODE_SIMPLE:
+		ours = (smrt_get32(smrt, CISS_I2O_INTERRUPT_STATUS) &
+		    CISS_ISR_BIT_SIMPLE_INTR) != 0;
+		break;
+
+	case SMRT_CTLR_MODE_PERFORMANT:
+		if (smrt->smrt_interrupt_type == DDI_INTR_TYPE_FIXED) {
+			/*
+			 * With fixed interrupts, we follow the sequence the
+			 * CISS specification gives for the Performant
+			 * Transport Method: read the Outbound Doorbell Status
+			 * Register to see if the controller raised the
+			 * interrupt (this read also flushes any posted writes
+			 * to the reply queue), write to the Outbound Doorbell
+			 * Clear Register to acknowledge it, then read the
+			 * status register again to make sure the clear has
+			 * reached the controller before we look at the reply
+			 * queue.  A completion posted after that will raise
+			 * a new interrupt.
+			 *
+			 * As fixed interrupts may be shared, we claim the
+			 * interrupt only if the doorbell was set or the reply
+			 * queue has work in it.  The doorbell may be set while
+			 * the queue is empty when a poll has already consumed
+			 * the completions.
+			 */
+			uint32_t odb = smrt_get32(smrt,
+			    CISS_I2O_OUTBOUND_DOORBELL_STATUS);
+			if (odb & CISS_ODC_BIT_PERF_CLEAR) {
+				smrt_put32(smrt,
+				    CISS_I2O_OUTBOUND_DOORBELL_CLEAR,
+				    CISS_ODC_BIT_PERF_CLEAR);
+				(void) smrt_get32(smrt,
+				    CISS_I2O_OUTBOUND_DOORBELL_STATUS);
+			}
+			ours = (odb & CISS_ODC_BIT_PERF_CLEAR) != 0 ||
+			    smrt_reply_pending_perf(smrt);
+		} else {
+			/*
+			 * MSI and MSI-X interrupts are not shared and need
+			 * not be acknowledged.
+			 */
+			ours = B_TRUE;
+		}
+		break;
+
+	default:
+		panic("unknown controller mode");
+	}
+
+	if (!ours) {
+		smrt->smrt_stats.smrts_unclaimed_interrupts++;
+		smrt->smrt_last_interrupt_unclaimed = now;
+
+		/*
+		 * Check to see if the firmware has come to rest.  If it has,
+		 * this routine will panic the system.
+		 */
+		smrt_lockup_check(smrt);
+
+		mutex_exit(&smrt->smrt_mutex);
+		return (DDI_INTR_UNCLAIMED);
+	}
+
+	smrt->smrt_stats.smrts_claimed_interrupts++;
+	smrt->smrt_last_interrupt_claimed = now;
+
+	/*
+	 * The interrupt was from our controller, so collect any pending
+	 * command completions.
+	 */
+	smrt_retrieve(smrt);
+
+	/*
+	 * Process any commands in the completion queue.
+	 */
+	smrt_process_finishq(smrt);
+
+	mutex_exit(&smrt->smrt_mutex);
+
+	return (DDI_INTR_CLAIMED);
+}
+
+/*
+ * Set to zero to use MSI rather than MSI-X interrupts with the Performant
+ * Transport Method.  This is intended as a workaround should MSI-X prove
+ * unreliable on a particular controller or firmware version.
+ */
+int smrt_perf_msix = 1;
+
 static boolean_t
 smrt_try_msix(smrt_t *smrt)
 {
 	char *fwver = smrt->smrt_versions.smrtv_firmware_rev;
+
+	/*
+	 * MSI-X interrupts are expected to work with the Performant Transport
+	 * Method on all controllers, including Generation 9.  The concerns
+	 * below relate to the Simple Transport Method.
+	 */
+	if (smrt->smrt_ctlr_mode == SMRT_CTLR_MODE_PERFORMANT) {
+		return (smrt_perf_msix != 0);
+	}
 
 	/*
 	 * Generation 9 controllers end up having a different firmware
@@ -170,7 +300,8 @@ smrt_interrupts_setup(smrt_t *smrt)
 	 */
 	switch (smrt->smrt_ctlr_mode) {
 	case SMRT_CTLR_MODE_SIMPLE:
-		hw_isr = smrt_isr_hw_simple;
+	case SMRT_CTLR_MODE_PERFORMANT:
+		hw_isr = smrt_isr_hw;
 		break;
 	default:
 		panic("unknown controller mode");
