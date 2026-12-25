@@ -3044,6 +3044,7 @@ file path=opt/zfs-tests/tests/functional/rootpool/setup mode=0555
 dir  path=opt/zfs-tests/tests/functional/rsend
 file path=opt/zfs-tests/tests/functional/rsend/cleanup mode=0555
 file path=opt/zfs-tests/tests/functional/rsend/recv_secpolicy mode=0555
+file path=opt/zfs-tests/tests/functional/rsend/recv_write_compress_neg mode=0555
 file path=opt/zfs-tests/tests/functional/rsend/rsend.cfg mode=0444
 file path=opt/zfs-tests/tests/functional/rsend/rsend.kshlib mode=0444
 file path=opt/zfs-tests/tests/functional/rsend/rsend_001_pos mode=0555
@@ -3106,6 +3107,28 @@ file path=opt/zfs-tests/tests/functional/rsend/send_realloc_encrypted_files \
 file path=opt/zfs-tests/tests/functional/rsend/send_realloc_files mode=0555
 file path=opt/zfs-tests/tests/functional/rsend/send_spill_block mode=0555
 file path=opt/zfs-tests/tests/functional/rsend/setup mode=0555
+file path=opt/zfs-tests/tests/functional/rsend/spill-raw-compress-empty.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/spill-raw-compress-inherit.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/spill-raw-compress-off.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/spill-raw-compress-on.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-compress-empty.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-compress-off.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-compress-on.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-raw-compress-empty.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-raw-compress-inherit.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-raw-compress-off.zsend.bz2 \
+    mode=0444
+file path=opt/zfs-tests/tests/functional/rsend/write-raw-compress-on.zsend.bz2 \
+    mode=0444
 dir  path=opt/zfs-tests/tests/functional/scrub_mirror
 file path=opt/zfs-tests/tests/functional/scrub_mirror/cleanup mode=0555
 file path=opt/zfs-tests/tests/functional/scrub_mirror/default.cfg mode=0444

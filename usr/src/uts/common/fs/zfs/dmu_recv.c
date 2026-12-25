@@ -2114,6 +2114,40 @@ receive_read_prefetch(struct receive_arg *ra,
 }
 
 /*
+ * Check the compression type and sizes of a payload that is written to disk
+ * as-is: a compressed DRR_WRITE, or a raw DRR_WRITE or DRR_SPILL. The
+ * record's type becomes the new block pointer's compression, so it must be
+ * one that can be read back. The sender copies it from BP_GET_COMPRESS(),
+ * which is ZIO_COMPRESS_OFF or an algorithm with a decompressor: INHERIT and
+ * ON are property values, and EMPTY becomes OFF or a hole. An OFF block's
+ * payload is the logical block itself, and only raw records carry OFF.
+ *
+ * This must be called before the arc buf is allocated. The buf is sized by
+ * the compressed size, but DRR_WRITE_PAYLOAD_SIZE() is the logical size for
+ * type INHERIT, and DRR_SPILL_PAYLOAD_SIZE() is the logical size for a zero
+ * compressed size, so the payload of such a record would overrun the buf.
+ */
+static int
+receive_check_payload_compress(uint8_t compress, boolean_t raw,
+    uint64_t lsize, uint64_t psize)
+{
+	if (compress >= ZIO_COMPRESS_FUNCTIONS)
+		return (SET_ERROR(EINVAL));
+
+	if (psize == 0 || psize > lsize)
+		return (SET_ERROR(EINVAL));
+
+	if (compress == ZIO_COMPRESS_OFF) {
+		if (!raw || psize != lsize)
+			return (SET_ERROR(EINVAL));
+	} else if (zio_compress_table[compress].ci_decompress == NULL) {
+		return (SET_ERROR(EINVAL));
+	}
+
+	return (0);
+}
+
+/*
  * Read records off the stream, issuing any necessary prefetches.
  */
 static int
@@ -2172,6 +2206,14 @@ receive_read_record(struct receive_arg *ra)
 
 		if (size > SPA_MAXBLOCKSIZE)
 			return (SET_ERROR(ERANGE));
+
+		if (ra->raw || DRR_WRITE_COMPRESSED(drrw)) {
+			err = receive_check_payload_compress(
+			    drrw->drr_compressiontype, ra->raw,
+			    drrw->drr_logical_size, drrw->drr_compressed_size);
+			if (err != 0)
+				return (err);
+		}
 
 		if (ra->raw) {
 			boolean_t byteorder = ZFS_HOST_BYTEORDER ^
@@ -2272,6 +2314,14 @@ receive_read_record(struct receive_arg *ra)
 
 		if (len > SPA_MAXBLOCKSIZE)
 			return (SET_ERROR(ERANGE));
+
+		if (ra->raw) {
+			err = receive_check_payload_compress(
+			    drrs->drr_compressiontype, B_TRUE,
+			    drrs->drr_length, drrs->drr_compressed_size);
+			if (err != 0)
+				return (err);
+		}
 
 		/* DRR_SPILL records are either raw or uncompressed */
 		if (ra->raw) {
